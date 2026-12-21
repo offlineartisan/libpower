@@ -1,0 +1,60 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use List, cond
+pub from RattleFloats.Proofs.Bounds use ◌<ᶠ◌, ◌≤ᶠ◌
+pub from RattleFloats.Value use IsFinite
+from RattleIeee.Bits use of_bits
+pub from RattleIeee.Float use Float, binary32, canonicalize
+from RattleIeee.Float use fin
+from RattleIntegers.Integer use ltb_ℤ, neg_ℤ, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+pub from RattleSep.Proofs.Ieee.Class use NotNan
+from native.List use get_or
+from std.Bool use false
+
+abbrev pub fzero : Float
+fzero = fin false 0 (pos 0)
+
+abbrev pub ftwo_pi : Float
+ftwo_pi = of_bits binary32 1086918619 -- 0x40c90fdb = 2.0_f32 * PI
+
+abbrev pub raw_at : List Float → ℕ → Float
+raw_at xs k = get_or xs k fzero
+
+abbrev pub PhaseInRange : Float → Type 0
+PhaseInRange x = IsFinite x × NotNan x × (fzero ≤ᶠ x) × (x <ᶠ ftwo_pi)
+
+abbrev pub neg_i64 : ℕ → ℤ
+neg_i64 n = neg_ℤ (pos n)
+
+-- Q30 Schur-Cohn / Jury stability triangle constants
+abbrev pub Q30_ONE : ℕ
+Q30_ONE = 1073741824
+
+abbrev pub Q30_R : ℕ
+Q30_R = 1068373114
+
+abbrev pub Q30_EPS : ℕ
+Q30_EPS = 1073741
+
+abbrev pub clamp_z : ℤ → ℤ → ℤ → ℤ
+clamp_z x lo hi = cond (ltb_ℤ x lo) lo (cond (ltb_ℤ hi x) hi x)
+
+-- Strict Schur-Cohn / Jury triangle:
+--   |a2| <= Q30_R < Q30_ONE  and  |a1| <= Q30_ONE + a2 - Q30_EPS
+-- Implies |a2| < 1, 1 + a1 + a2 > 0, 1 - a1 + a2 > 0, and every root |z| < 1.
+abbrev pub InJurySafe : ℤ → ℤ → Type 0
+InJurySafe a1 a2 =
+    (neg_ℤ (pos Q30_R) ≤ℤ a2)
+    × (a2 ≤ℤ pos Q30_R)
+    × (neg_ℤ (pos Q30_ONE +ℤ a2 -ℤ pos Q30_EPS) ≤ℤ a1)
+    × (a1 ≤ℤ (pos Q30_ONE +ℤ a2 -ℤ pos Q30_EPS))
+
+abbrev pub jury_project_spec : ℤ → ℤ → ℤ × ℤ
+jury_project_spec a1 a2 =
+    let a2_c = clamp_z a2 (neg_ℤ (pos Q30_R)) (pos Q30_R) in
+    let lim = pos Q30_ONE +ℤ a2_c -ℤ pos Q30_EPS in
+    (clamp_z a1 (neg_ℤ lim) lim, a2_c)
+
+-- Homogenized characteristic polynomial Q30_ONE * num^2 + a1 * num * den + a2 * den^2
+abbrev pub char_poly : ℤ → ℤ → ℤ → ℤ → ℤ
+char_poly a1 a2 num den =
+    (pos Q30_ONE *ℤ num) *ℤ num +ℤ (a1 *ℤ num) *ℤ den +ℤ (a2 *ℤ den) *ℤ den

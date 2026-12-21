@@ -1,0 +1,67 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod JuryTheorems
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.pll_iir.crate.needs use
+    jury_project_q30-returns-clause-safe-goal, wrap_phase-returns-clause-in_range-goal
+from Rattle.pll_iir.crate.proofs.JuryTheorems use jury_project_safe
+from Rattle.pll_iir.specs use InJurySafe, IsFinite, NotNan, PhaseInRange, ftwo_pi, fzero, ◌<ᶠ◌, ◌≤ᶠ◌
+from RattleFloats.Ieee use Float, binary32, fin, inf, nan, of_bits
+from RattleFloats.Proofs.Bounds use T_of_true, finite_between, true_of_T
+from RattleFloats.Proofs.FloatOps use le_iff, lt_iff
+from RattleFloats.Solve.Rat use atom, follows, lin
+from RattleIntegers.Proofs.Integer use integers
+from native.List use elements, get_elem?-eq-get_or, lengths
+from std.Bool use false, false≢true, true
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (with_elements, elements, lengths, get_elem?-eq-get_or, integers)
+
+finite_to_not_nan : (x : Float) → IsFinite x → NotNan x
+finite_to_not_nan (fin _ _ _) _ = tt
+finite_to_not_nan (inf _) never = absurd never
+finite_to_not_nan (nan _ _ _) never = absurd never
+
+lt_to_le_f : (a b : Float) → a <ᶠ b → a ≤ᶠ b
+lt_to_le_f (fin sa ma ea) (fin sb mb eb) h =
+    let vlt = (lt_iff (fin sa ma ea) (fin sb mb eb) tt tt).0 (T_of_true _ h) in
+    true_of_T _ ((le_iff (fin sa ma ea) (fin sb mb eb) tt tt).1 (lin vlt (reify atom) unfold follows in tt))
+lt_to_le_f (nan _ _ _) _ h = absurd (false≢true h)
+lt_to_le_f _ (nan _ _ _) h = absurd (false≢true h)
+lt_to_le_f (inf true) (inf false) _ = refl
+lt_to_le_f (inf true) (fin _ _ _) _ = refl
+lt_to_le_f (inf true) (inf true) h = absurd (false≢true h)
+lt_to_le_f (inf false) _ h = absurd (false≢true h)
+lt_to_le_f (fin _ _ _) (inf false) _ = refl
+lt_to_le_f (fin _ _ _) (inf true) h = absurd (false≢true h)
+
+zero_phase_in_range : PhaseInRange (of_bits binary32 0)
+zero_phase_in_range = (tt, tt, refl, refl)
+
+pub wrap_phase-returns-clause-in_range {𝓁} : wrap_phase-returns-clause-in_range-goal {𝓁}
+wrap_phase-returns-clause-in_range known =
+    let th = known.loop-th-2.th in
+    let tp_eq : known.from_bits-two_pi.result ≡ ftwo_pi = known.from_bits-two_pi.ensures.value in
+    elim known.if-th-ge0.branch [
+      | inl ge0 ↦
+          elim ge0.if-th-two_pi-then-th-ge0.branch [
+            | inl lt2p ↦
+                let lt_raw : th <ᶠ ftwo_pi = subst (λ t. th <ᶠ t) tp_eq lt2p.if-th-two_pi-then-th-ge0.is in
+                let le2p : th ≤ᶠ ftwo_pi = lt_to_le_f th ftwo_pi lt_raw in
+                let fin_th : IsFinite th = finite_between fzero ftwo_pi th tt tt ge0.if-th-ge0.is le2p in
+                subst PhaseInRange (sym (ge0.value-is ∙ lt2p.value-is))
+                  (fin_th, finite_to_not_nan th fin_th, ge0.if-th-ge0.is, lt_raw)
+            | inr ge2p ↦
+                subst PhaseInRange (sym (ge0.value-is ∙ ge2p.value-is)) zero_phase_in_range
+          ]
+      | inr lt0 ↦
+          subst PhaseInRange (sym lt0.value-is) zero_phase_in_range
+    ]
+
+pub jury_project_q30-returns-clause-safe {𝓁} : jury_project_q30-returns-clause-safe-goal {𝓁}
+jury_project_q30-returns-clause-safe known =
+    let s = jury_project_safe known.args.a1 known.args.a2 in
+    grind only (integers, s, known.lim.is, known.clamp_i64-a1_safe.ensures.value, known.clamp_i64-a2_safe.ensures.value)

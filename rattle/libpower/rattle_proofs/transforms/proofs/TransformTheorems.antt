@@ -1,0 +1,204 @@
+-- 0-axiom Algebraic Clarke & Park Theorems over ℚ and ℤ.
+-- Proves:
+--   1. Park / IPark exact round-trip: T_Park^-1 * T_Park = I and T_Park * T_Park^-1 = I
+--   2. Park / IPark orthogonality: norm preservation & inner-product preservation
+--   3. Park / IPark integer-scaled round-trip & norm scaling over ℤ (ZRing)
+--   4. Clarke / IClarke exact round-trip: T_Clarke^-1 * T_Clarke = I and T_Clarke * T_Clarke^-1 = I
+--   5. Balanced 3-phase zero-sequence vanishing & upstream IClarke exactness on balanced signals
+--   6. Clarke Parseval / instantaneous power invariance: (3/2)(α² + β²) + 3 z² = a² + b² + c²
+--   7. Full Clarke+Park -> IPark+IClarke pipeline round-trip identity T^-1 * T = I
+--   8. Integer-scaled Clarke Parseval identity over ℤ (ZRing)
+
+from Rattle.dsp_core.specs.Lemmas.ZRing use to_rat_inj, z_to_rat
+from Rattle.transforms.specs use
+    Vec2Q, Vec2Z, Vec3Q, Vec3Z, clarke3_z, clarke_q, dot2_q, dot2_z, iclarke_full_q,
+    iclarke_nobias_q, ipark_q, ipark_z, norm2_q, norm2_z, park_q, park_z, q2, q3
+from RattleFloats.Solve.Rat use alike, atom, ring
+from RattleIntegers.Integer use pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from reals.Rational.Rat use nat, ℚ, 𝟘, 𝟙, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌//◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- 1. Park / IPark exact round-trip over ℚ (T_Park^-1 * T_Park = I)
+
+pub park_ipark_roundtrip_q : (v : Vec2Q) (s c : ℚ)
+    → c *ℚ c +ℚ s *ℚ s ≡ 𝟙
+    → ipark_q (park_q v s c) s c ≡ v
+park_ipark_roundtrip_q v s c unit =
+    let f0 : (ipark_q (park_q v s c) s c).0 ≡ (c *ℚ c +ℚ s *ℚ s) *ℚ v.0 =
+        ring (reify atom) unfold alike in tt in
+    let f1 : (ipark_q (park_q v s c) s c).1 ≡ (c *ℚ c +ℚ s *ℚ s) *ℚ v.1 =
+        ring (reify atom) unfold alike in tt in
+    let e0 : (ipark_q (park_q v s c) s c).0 ≡ v.0 =
+        f0 ∙ ap (λ r. r *ℚ v.0) unit ∙ (ring (reify atom) unfold alike in tt) in
+    let e1 : (ipark_q (park_q v s c) s c).1 ≡ v.1 =
+        f1 ∙ ap (λ r. r *ℚ v.1) unit ∙ (ring (reify atom) unfold alike in tt) in
+    λ i. (e0 i, e1 i)
+
+pub ipark_park_roundtrip_q : (v : Vec2Q) (s c : ℚ)
+    → c *ℚ c +ℚ s *ℚ s ≡ 𝟙
+    → park_q (ipark_q v s c) s c ≡ v
+ipark_park_roundtrip_q v s c unit =
+    let f0 : (park_q (ipark_q v s c) s c).0 ≡ (c *ℚ c +ℚ s *ℚ s) *ℚ v.0 =
+        ring (reify atom) unfold alike in tt in
+    let f1 : (park_q (ipark_q v s c) s c).1 ≡ (c *ℚ c +ℚ s *ℚ s) *ℚ v.1 =
+        ring (reify atom) unfold alike in tt in
+    let e0 : (park_q (ipark_q v s c) s c).0 ≡ v.0 =
+        f0 ∙ ap (λ r. r *ℚ v.0) unit ∙ (ring (reify atom) unfold alike in tt) in
+    let e1 : (park_q (ipark_q v s c) s c).1 ≡ v.1 =
+        f1 ∙ ap (λ r. r *ℚ v.1) unit ∙ (ring (reify atom) unfold alike in tt) in
+    λ i. (e0 i, e1 i)
+
+-- ---- 2. Park / IPark orthogonality: norm & inner-product preservation over ℚ
+
+pub park_norm_preserved_q : (v : Vec2Q) (s c : ℚ)
+    → c *ℚ c +ℚ s *ℚ s ≡ 𝟙
+    → norm2_q (park_q v s c) ≡ norm2_q v
+park_norm_preserved_q v s c unit =
+    let fac : norm2_q (park_q v s c) ≡ (c *ℚ c +ℚ s *ℚ s) *ℚ norm2_q v =
+        ring (reify atom) unfold alike in tt in
+    fac ∙ ap (λ r. r *ℚ norm2_q v) unit ∙ (ring (reify atom) unfold alike in tt)
+
+pub ipark_norm_preserved_q : (v : Vec2Q) (s c : ℚ)
+    → c *ℚ c +ℚ s *ℚ s ≡ 𝟙
+    → norm2_q (ipark_q v s c) ≡ norm2_q v
+ipark_norm_preserved_q v s c unit =
+    let fac : norm2_q (ipark_q v s c) ≡ (c *ℚ c +ℚ s *ℚ s) *ℚ norm2_q v =
+        ring (reify atom) unfold alike in tt in
+    fac ∙ ap (λ r. r *ℚ norm2_q v) unit ∙ (ring (reify atom) unfold alike in tt)
+
+pub park_inner_product_preserved_q : (u v : Vec2Q) (s c : ℚ)
+    → c *ℚ c +ℚ s *ℚ s ≡ 𝟙
+    → dot2_q (park_q u s c) (park_q v s c) ≡ dot2_q u v
+park_inner_product_preserved_q u v s c unit =
+    let fac : dot2_q (park_q u s c) (park_q v s c) ≡ (c *ℚ c +ℚ s *ℚ s) *ℚ dot2_q u v =
+        ring (reify atom) unfold alike in tt in
+    fac ∙ ap (λ r. r *ℚ dot2_q u v) unit ∙ (ring (reify atom) unfold alike in tt)
+
+-- ---- 3. Park / IPark exact scaled round-trip & norm identity over ℤ (ZRing)
+
+pub park_ipark_scaled_z : (v : Vec2Z) (s c : ℤ)
+    → ipark_z (park_z v s c) s c ≡ ((c *ℤ c +ℤ s *ℤ s) *ℤ v.0, (c *ℤ c +ℤ s *ℤ s) *ℤ v.1)
+park_ipark_scaled_z v s c =
+    let e0 = to_rat_inj _ _ (simp z_to_rat (ring (reify atom) unfold alike in tt)) in
+    let e1 = to_rat_inj _ _ (simp z_to_rat (ring (reify atom) unfold alike in tt)) in
+    λ i. (e0 i, e1 i)
+
+pub park_norm_scaled_z : (v : Vec2Z) (s c : ℤ)
+    → norm2_z (park_z v s c) ≡ (c *ℤ c +ℤ s *ℤ s) *ℤ norm2_z v
+park_norm_scaled_z v s c =
+    to_rat_inj _ _ (simp z_to_rat (ring (reify atom) unfold alike in tt))
+
+pub park_inner_product_scaled_z : (u v : Vec2Z) (s c : ℤ)
+    → dot2_z (park_z u s c) (park_z v s c) ≡ (c *ℤ c +ℤ s *ℤ s) *ℤ dot2_z u v
+park_inner_product_scaled_z u v s c =
+    to_rat_inj _ _ (simp z_to_rat (ring (reify atom) unfold alike in tt))
+
+-- ---- 4. Clarke / IClarke exact round-trip over ℚ (T_Clarke^-1 * T_Clarke = I)
+
+pub clarke_iclarke_roundtrip_q : (sq3 : ℚ) (v : Vec3Q)
+    → sq3 *ℚ sq3 ≡ q3
+    → iclarke_full_q sq3 (clarke_q sq3 v) ≡ v
+clarke_iclarke_roundtrip_q sq3 v h3 =
+    let e0 : (iclarke_full_q sq3 (clarke_q sq3 v)).0 ≡ v.0 =
+        ring (reify atom) unfold alike in tt in
+    let f1 : (iclarke_full_q sq3 (clarke_q sq3 v)).1
+        ≡ (1 // 6) *ℚ (sq3 *ℚ sq3) *ℚ (v.1 -ℚ v.2) +ℚ (1 // 2) *ℚ (v.1 +ℚ v.2) =
+        ring (reify atom) unfold alike in tt in
+    let e1 : (iclarke_full_q sq3 (clarke_q sq3 v)).1 ≡ v.1 =
+        f1 ∙ ap (λ r. (1 // 6) *ℚ r *ℚ (v.1 -ℚ v.2) +ℚ (1 // 2) *ℚ (v.1 +ℚ v.2)) h3
+           ∙ (ring (reify atom) unfold alike in tt) in
+    let f2 : (iclarke_full_q sq3 (clarke_q sq3 v)).2
+        ≡ (1 // 2) *ℚ (v.1 +ℚ v.2) -ℚ (1 // 6) *ℚ (sq3 *ℚ sq3) *ℚ (v.1 -ℚ v.2) =
+        ring (reify atom) unfold alike in tt in
+    let e2 : (iclarke_full_q sq3 (clarke_q sq3 v)).2 ≡ v.2 =
+        f2 ∙ ap (λ r. (1 // 2) *ℚ (v.1 +ℚ v.2) -ℚ (1 // 6) *ℚ r *ℚ (v.1 -ℚ v.2)) h3
+           ∙ (ring (reify atom) unfold alike in tt) in
+    λ i. (e0 i, e1 i, e2 i)
+
+pub iclarke_clarke_roundtrip_q : (sq3 : ℚ) (v : Vec3Q)
+    → sq3 *ℚ sq3 ≡ q3
+    → clarke_q sq3 (iclarke_full_q sq3 v) ≡ v
+iclarke_clarke_roundtrip_q sq3 v h3 =
+    let e0 : (clarke_q sq3 (iclarke_full_q sq3 v)).0 ≡ v.0 =
+        ring (reify atom) unfold alike in tt in
+    let f1 : (clarke_q sq3 (iclarke_full_q sq3 v)).1 ≡ (1 // 3) *ℚ (sq3 *ℚ sq3) *ℚ v.1 =
+        ring (reify atom) unfold alike in tt in
+    let e1 : (clarke_q sq3 (iclarke_full_q sq3 v)).1 ≡ v.1 =
+        f1 ∙ ap (λ r. (1 // 3) *ℚ r *ℚ v.1) h3 ∙ (ring (reify atom) unfold alike in tt) in
+    let e2 : (clarke_q sq3 (iclarke_full_q sq3 v)).2 ≡ v.2 =
+        ring (reify atom) unfold alike in tt in
+    λ i. (e0 i, e1 i, e2 i)
+
+-- ---- 5. Balanced 3-phase zero-sequence vanishing & upstream IClarke exactness
+
+pub clarke_balanced_zero_q : (sq3 : ℚ) (v : Vec3Q)
+    → v.0 +ℚ v.1 +ℚ v.2 ≡ 𝟘
+    → (clarke_q sq3 v).2 ≡ 𝟘
+clarke_balanced_zero_q sq3 v bal =
+    ap (λ s. (1 // 3) *ℚ s) bal ∙ (ring (reify atom) unfold alike in tt)
+
+pub clarke_iclarke_balanced_nobias_q : (sq3 : ℚ) (v : Vec3Q)
+    → sq3 *ℚ sq3 ≡ q3
+    → v.0 +ℚ v.1 +ℚ v.2 ≡ 𝟘
+    → iclarke_nobias_q sq3 (clarke_q sq3 v) ≡ v
+clarke_iclarke_balanced_nobias_q sq3 v h3 bal =
+    let z0 = clarke_balanced_zero_q sq3 v bal in
+    let full = clarke_iclarke_roundtrip_q sq3 v h3 in
+    let cl = clarke_q sq3 v in
+    let nb_eq_full : iclarke_nobias_q sq3 cl ≡ iclarke_full_q sq3 cl =
+        let g0 : cl.0 ≡ cl.0 +ℚ cl.2 =
+            (ring (reify atom) unfold alike in tt) ∙ ap (λ z. cl.0 +ℚ z) (sym z0) in
+        let g1 : (iclarke_nobias_q sq3 cl).1 ≡ (iclarke_full_q sq3 cl).1 =
+            (ring (reify atom) unfold alike in tt) ∙ ap (λ z. (iclarke_nobias_q sq3 cl).1 +ℚ z) (sym z0) in
+        let g2 : (iclarke_nobias_q sq3 cl).2 ≡ (iclarke_full_q sq3 cl).2 =
+            (ring (reify atom) unfold alike in tt) ∙ ap (λ z. (iclarke_nobias_q sq3 cl).2 +ℚ z) (sym z0) in
+        λ i. (g0 i, g1 i, g2 i) in
+    nb_eq_full ∙ full
+
+-- ---- 6. Clarke Parseval / 3-phase instantaneous power invariance
+
+pub clarke_power_norm_q : (sq3 : ℚ) (v : Vec3Q)
+    → sq3 *ℚ sq3 ≡ q3
+    → (3 // 2) *ℚ ((clarke_q sq3 v).0 *ℚ (clarke_q sq3 v).0 +ℚ (clarke_q sq3 v).1 *ℚ (clarke_q sq3 v).1)
+      +ℚ q3 *ℚ ((clarke_q sq3 v).2 *ℚ (clarke_q sq3 v).2)
+      ≡ v.0 *ℚ v.0 +ℚ v.1 *ℚ v.1 +ℚ v.2 *ℚ v.2
+clarke_power_norm_q sq3 v h3 =
+    let cl = clarke_q sq3 v in
+    let fac : (3 // 2) *ℚ (cl.0 *ℚ cl.0 +ℚ cl.1 *ℚ cl.1) +ℚ q3 *ℚ (cl.2 *ℚ cl.2)
+        ≡ (1 // 6) *ℚ (sq3 *ℚ sq3) *ℚ ((v.1 -ℚ v.2) *ℚ (v.1 -ℚ v.2))
+          +ℚ (v.0 *ℚ v.0 +ℚ (1 // 2) *ℚ (v.1 +ℚ v.2) *ℚ (v.1 +ℚ v.2)) =
+        ring (reify atom) unfold alike in tt in
+    fac
+    ∙ ap (λ r. (1 // 6) *ℚ r *ℚ ((v.1 -ℚ v.2) *ℚ (v.1 -ℚ v.2))
+               +ℚ (v.0 *ℚ v.0 +ℚ (1 // 2) *ℚ (v.1 +ℚ v.2) *ℚ (v.1 +ℚ v.2))) h3
+    ∙ (ring (reify atom) unfold alike in tt)
+
+-- ---- 7. Full Clarke + Park -> IPark + IClarke pipeline round-trip (T^-1 * T = I)
+
+pub clarke_park_full_roundtrip_q : (sq3 s c : ℚ) (v : Vec3Q)
+    → sq3 *ℚ sq3 ≡ q3
+    → c *ℚ c +ℚ s *ℚ s ≡ 𝟙
+    → let cl = clarke_q sq3 v in
+      let dq = park_q (cl.0, cl.1) s c in
+      let ab = ipark_q dq s c in
+      iclarke_full_q sq3 (ab.0, ab.1, cl.2) ≡ v
+clarke_park_full_roundtrip_q sq3 s c v h3 unit =
+    let cl = clarke_q sq3 v in
+    let rt_park = park_ipark_roundtrip_q (cl.0, cl.1) s c unit in
+    let step1 : iclarke_full_q sq3 ((ipark_q (park_q (cl.0, cl.1) s c) s c).0,
+                                    (ipark_q (park_q (cl.0, cl.1) s c) s c).1, cl.2)
+                ≡ iclarke_full_q sq3 cl =
+        ap (λ p. iclarke_full_q sq3 (p.0, p.1, cl.2)) rt_park in
+    step1 ∙ clarke_iclarke_roundtrip_q sq3 v h3
+
+-- ---- 8. Integer-scaled Clarke Parseval identity over ℤ (ZRing)
+-- With clarke3_z sq3 v = (2a - b - c, sq3*(b - c), a + b + c):
+--   3*(2a - b - c)^2 + 9*(b - c)^2 + 6*(a + b + c)^2 = 18*(a^2 + b^2 + c^2)
+
+pub clarke3_parseval_z : (v : Vec3Z)
+    → pos 3 *ℤ ((pos 2 *ℤ v.0 -ℤ v.1 -ℤ v.2) *ℤ (pos 2 *ℤ v.0 -ℤ v.1 -ℤ v.2))
+      +ℤ pos 9 *ℤ ((v.1 -ℤ v.2) *ℤ (v.1 -ℤ v.2))
+      +ℤ pos 6 *ℤ ((v.0 +ℤ v.1 +ℤ v.2) *ℤ (v.0 +ℤ v.1 +ℤ v.2))
+      ≡ pos 18 *ℤ (v.0 *ℤ v.0 +ℤ v.1 *ℤ v.1 +ℤ v.2 *ℤ v.2)
+clarke3_parseval_z v =
+    to_rat_inj _ _ (simp z_to_rat (ring (reify atom) unfold alike in tt))

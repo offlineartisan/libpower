@@ -1,0 +1,137 @@
+{
+  "crate": "libpower",
+  "upstream_repo": "https://github.com/shishir-dey/libpower",
+  "upstream_version": "0.2.0",
+  "upstream_commit": "d44a254adc045a93e1615c8961a811f4f81bae05",
+  "base_seed_hex": "0x5eed1b0020260001",
+  "prng": "splitmix64",
+  "endianness": "little-endian",
+  "sample_type": "f32",
+  "total_files": 22,
+  "total_nan_count": 0,
+  "total_inf_count": 0,
+  "regimes": {
+    "B": "0 ULP exact f32 on algebraic transforms, PI/PID/2P2Z/3P3Z, Butterworth/Chebyshev",
+    "C": "IsFinite/NotNan, orthogonality T^-1*T = I, Jury/Lyapunov stability, phase wrap [0, 2pi) on SOGI-PLL"
+  },
+  "cases": [
+    {
+      "name": "clarke_park_roundtrip",
+      "subsystem": "transform",
+      "regime": "B+C",
+      "apis": ["Clarke::calculate", "Clarke::calculate_stateful", "Clarke::calculate_amplitude_invariant", "Park::calculate", "IPark::calculate", "IClarke::calculate"],
+      "layout": {
+        "input": "[a, b, c, sin_theta, cos_theta]",
+        "golden_roundtrip": "[clarke_alpha, clarke_beta, clarke_zero, park_d, park_q, park_z, ipark_alpha, ipark_beta, ipark_zero, iclarke_a, iclarke_b, iclarke_c]",
+        "golden_amp_inv": "[ai_alpha, ai_beta, ai_zero]"
+      },
+      "params": {"frames": 4096, "balanced": "0..1024", "unbalanced": "1024..2048", "zero_near_zero": "2048..2560", "extreme": "2560..3072", "prng": "3072..4096", "seed_hex": "0x5eed1b0020260101"},
+      "checks": {"balanced_max_abs_zero": 1.424153743e-4, "park_ipark_max_abs_err": 6.103515625e-5},
+      "inputs": [{"path": "inputs/clarke_park_roundtrip.f32.bin", "type": "f32", "count": 4096, "stride": 5, "bytes": 81920, "sha256": "990b8229359638e4344f73b8c2756916a08df903f6743c94de6d65a4cc410821", "nan_count": 0, "inf_count": 0, "min": -1.000000015e30, "max": 1.000000015e30}],
+      "outputs": [{"path": "golden/clarke_park_roundtrip.f32.bin", "type": "f32", "count": 4096, "stride": 12, "bytes": 196608, "sha256": "39bf468db415f595419d53bcd1b9e4a40b17fe1374dc4b36b9c9bb4a802f316c", "nan_count": 0, "inf_count": 0, "min": -1.287901014e30, "max": 1.333304037e30}, {"path": "golden/clarke_amp_inv.f32.bin", "type": "f32", "count": 4096, "stride": 3, "bytes": 49152, "sha256": "46e9e743ef284cc181edb6e815e8e05e091479ccebbe5c7f275e3407293497e4", "nan_count": 0, "inf_count": 0, "min": -1.499999947e30, "max": 1.732050840e30}],
+      "notes": "Upstream quirks preserved: IClarke ignores zero and uses 1.732 approx for sqrt(3); Park sets z=0.0; IPark leaves zero unchanged."
+    },
+    {
+      "name": "sogi_pll_grid",
+      "subsystem": "pll",
+      "regime": "C",
+      "apis": ["SPLL::new", "SPLL::set_pi_gains", "SPLL::set_sogi_gain", "SPLL::calculate", "SPLL::get_frequency", "SPLL::get_phase", "SPLL::get_omega", "SPLL::get_v_alpha", "SPLL::get_v_beta", "SPLL::get_phase_error"],
+      "layout": {
+        "input": "[v_grid]",
+        "golden": "[frequency, phase, omega, v_alpha, v_beta, phase_error]"
+      },
+      "params": {"samples": 10000, "fs_hz": 10000, "nominal_freq_hz": 50, "step_freq_hz": 50.5, "kp": 0.02, "ki": 0.2, "k_sogi": 1.414, "amplitude_pu": 1, "segments": "0..3000 50Hz, 3000..6000 50.5Hz step, 6000..10000 50.5Hz + 10% 5th harmonic"},
+      "checks": {"phase_out_of_bounds_count": 0, "freq_est_min_hz": 4.948657990e1, "freq_est_max_hz": 5.202491760e1},
+      "inputs": [{"path": "inputs/sogi_pll_grid.f32.bin", "type": "f32", "count": 10000, "stride": 1, "bytes": 40000, "sha256": "f4d84299be88607c53444dcb101742c29b1c652ee8959e83ae24b34124261e9d", "nan_count": 0, "inf_count": 0, "min": -1.100000024e0, "max": 1.099999785e0}],
+      "outputs": [{"path": "golden/sogi_pll_grid.f32.bin", "type": "f32", "count": 10000, "stride": 6, "bytes": 240000, "sha256": "d22b308afe6c86dcfff6d9d13c2c54bf2f565630ca74658debe273a8850a3f66", "nan_count": 0, "inf_count": 0, "min": -4.604537048e2, "max": 4.630758362e2}],
+      "notes": "Normalized 1.0 pu grid voltage with kp=0.02, ki=0.2 (scaled by ~1/(k_sogi*wn) to compensate for v_beta = k_sogi * wn * x2 quirk in upstream/src/pll/spll_1ph_sogi.rs)."
+    },
+    {
+      "name": "sogi_pll_silence",
+      "subsystem": "pll",
+      "regime": "C",
+      "apis": ["SPLL::new", "SPLL::set_pi_gains", "SPLL::set_sogi_gain", "SPLL::calculate"],
+      "layout": {
+        "input": "[v_grid]",
+        "golden": "[frequency, phase, omega, v_alpha, v_beta, phase_error]"
+      },
+      "params": {"samples": 1024, "fs_hz": 10000, "nominal_freq_hz": 50, "kp": 0.02, "ki": 0.2, "k_sogi": 1.414},
+      "inputs": [{"path": "inputs/sogi_pll_silence.f32.bin", "type": "f32", "count": 1024, "stride": 1, "bytes": 4096, "sha256": "ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7", "nan_count": 0, "inf_count": 0, "min": 0.000000000e0, "max": 0.000000000e0}],
+      "outputs": [{"path": "golden/sogi_pll_silence.f32.bin", "type": "f32", "count": 1024, "stride": 6, "bytes": 24576, "sha256": "f81563d453fc49e3d340363c2a25f11f364f9c3eba183497d8bcd417d4de6f7d", "nan_count": 0, "inf_count": 0, "min": 0.000000000e0, "max": 3.141592712e2}],
+      "notes": "All-zero grid input silence test."
+    },
+    {
+      "name": "control_loops",
+      "subsystem": "control",
+      "regime": "B",
+      "apis": ["ControllerPI::with_gains", "ControllerPI::set_limits", "ControllerPI::calculate", "ControllerPID::new", "ControllerPID::update", "Controller2p2z::new", "Controller2p2z::calculate", "Controller3p3z::new", "Controller3p3z::calculate"],
+      "layout": {
+        "input": "[ref_input, fdbk, time]",
+        "golden": "separate [output] f32 streams per controller"
+      },
+      "params": {
+        "frames": 4096,
+        "fs_hz": 10000,
+        "segments": "0..1024 step, 1024..2048 ramp, 2048..3072 disturbance (dt=0 at idx 2500), 3072..4096 saturation",
+        "pi": {"kp": 0.5, "ki": 0.05, "u_min": -10.0, "u_max": 10.0},
+        "pid": {"kp": 2.0, "ki": 0.1, "kd": 0.05},
+        "cntl_2p2z": {"b2": 0.3, "b1": 0.2, "b0": 0.1, "a2": 0.2, "a1": 0.1, "min": -10.0, "max": 10.0},
+        "cntl_3p3z": {"b3": 0.15, "b2": 0.1, "b1": 0.05, "b0": 0.01, "a3": 0.1, "a2": 0.05, "a1": 0.01, "min": -10.0, "max": 10.0},
+        "seed_hex": "0x5eed1b0020260301"
+      },
+      "inputs": [{"path": "inputs/control_loops.f32.bin", "type": "f32", "count": 4096, "stride": 3, "bytes": 49152, "sha256": "19ea6b6a24515cf6000507cd6e859500cda3399896094fca1b8ced71b67c467a", "nan_count": 0, "inf_count": 0, "min": -5.000000000e1, "max": 5.000000000e1}],
+      "outputs": [{"path": "golden/control_pi.f32.bin", "type": "f32", "count": 4096, "stride": 1, "bytes": 16384, "sha256": "1fbf922b841ae1cec8f44bc51b83efe68868bab221851020c924fab9bbca253b", "nan_count": 0, "inf_count": 0, "min": -1.000000000e1, "max": 1.000000000e1}, {"path": "golden/control_pid.f32.bin", "type": "f32", "count": 4096, "stride": 1, "bytes": 16384, "sha256": "02dc9251b3fc28643b54c2daad00d750307d039622ebbe7e8391765e2711545e", "nan_count": 0, "inf_count": 0, "min": -2.669278320e3, "max": 1.775107178e3}, {"path": "golden/control_2p2z.f32.bin", "type": "f32", "count": 4096, "stride": 1, "bytes": 16384, "sha256": "6b87f16b5f7f351d333dfbe52c126715d72f000d3a34c244359bce0493fd3cbe", "nan_count": 0, "inf_count": 0, "min": -1.000000000e1, "max": 1.000000000e1}, {"path": "golden/control_3p3z.f32.bin", "type": "f32", "count": 4096, "stride": 1, "bytes": 16384, "sha256": "a88578d52c820078960e28b51e1c6a2872c4d635eadf95e21e37a9ecc362cf3d", "nan_count": 0, "inf_count": 0, "min": -1.000000000e1, "max": 1.000000000e1}],
+      "notes": "Exercises step, ramp, disturbance, duplicate-timestamp dt<=0 skip on PID, and +/-10.0 saturation/anti-windup."
+    },
+    {
+      "name": "iir_filters",
+      "subsystem": "filter",
+      "regime": "B",
+      "apis": ["ButterworthLPF::<4>::new_uninit", "ButterworthLPF::init", "ButterworthLPF::process", "ButterworthHPF::<4>::new_uninit", "ButterworthHPF::init", "ButterworthHPF::process", "ButterworthHPF::reset", "ChebyshevLPF::<4>::new_uninit", "ChebyshevLPF::init", "ChebyshevLPF::process", "ChebyshevHPF::<4>::new_uninit", "ChebyshevHPF::init", "ChebyshevHPF::process"],
+      "layout": {
+        "input": "[x]",
+        "golden": "separate [y] f32 streams per filter"
+      },
+      "params": {
+        "samples": 4096,
+        "fs_hz": 10000,
+        "order": 4,
+        "sections": 2,
+        "butterworth_lpf": {"cutoff_hz": 4000, "max_pole_radius": 0.8755, "chunk_reset_period": null},
+        "butterworth_hpf": {"cutoff_hz": 4000, "max_pole_radius": 1.9086, "chunk_reset_period": 32},
+        "chebyshev_lpf": {"cutoff_hz": 1000, "epsilon": 0.1, "max_pole_radius": 0.8686},
+        "chebyshev_hpf": {"cutoff_hz": 1000, "epsilon": 0.1, "max_pole_radius": 0.8899},
+        "segments": "0..2048 multi-tone (50/500/1000/2500/4000 Hz + PRNG), 2048..2560 impulse (+/-1), 2560..3072 silence, 3072..4096 extreme (+/-1e6, +/-1e-6, +/-1e12, -0.0, 1e-38)",
+        "seed_hex": "0x5eed1b0020260401"
+      },
+      "inputs": [{"path": "inputs/iir_filters.f32.bin", "type": "f32", "count": 4096, "stride": 1, "bytes": 16384, "sha256": "d5fafa802adb69ceceb1f0bb7614ec7cd2143a59b54f37132931cc6ded16a21f", "nan_count": 0, "inf_count": 0, "min": -9.999999959e11, "max": 9.999999959e11}],
+      "outputs": [{"path": "golden/butterworth_lpf.f32.bin", "type": "f32", "count": 4096, "stride": 1, "bytes": 16384, "sha256": "dedae36f60b7e793804394a3cecca8b573dd44c5db64c1cfe95977b555b9231c", "nan_count": 0, "inf_count": 0, "min": -6.062477312e10, "max": 6.308213965e10}, {"path": "golden/butterworth_hpf.f32.bin", "type": "f32", "count": 4096, "stride": 1, "bytes": 16384, "sha256": "1d1357ddc3002dd449a4b57156fce591079fac69b8687031ef4606306fdac655", "nan_count": 0, "inf_count": 0, "min": -2.210684456e19, "max": 1.158255016e19}, {"path": "golden/chebyshev_lpf.f32.bin", "type": "f32", "count": 4096, "stride": 1, "bytes": 16384, "sha256": "ad7632044b549dba75dc4ddf72a369d95291d8ace3851920ba2d08ca5531534d", "nan_count": 0, "inf_count": 0, "min": -1.877000356e11, "max": 1.889848361e11}, {"path": "golden/chebyshev_hpf.f32.bin", "type": "f32", "count": 4096, "stride": 1, "bytes": 16384, "sha256": "2bc957b184649469bac684d9391faf9efe940426ab838e76c9f8aed6d1181193", "nan_count": 0, "inf_count": 0, "min": -2.122355966e12, "max": 1.145361007e12}],
+      "notes": "UPSTREAM DEFECT (libpower 0.2.0): ButterworthLPF/HPF use wrong feedback sign convention (w0 = a*(x +/- 2*w1 + w2) - d1*w1 - d2*w2). At fc=1000/fs=10000 BLPF has max|z|=2.0521 (NaN explosion); at fc=4000/fs=10000 BLPF is Jury-stable (max|z|=0.8755). BHPF has min possible max|z|=1.0387 > 1 for all even orders 2..=8 and 0 < fc < fs/2, so BHPF resets every 32 samples while calling upstream process() verbatim."
+    },
+    {
+      "name": "long_horizon_65k",
+      "subsystem": "end_to_end",
+      "regime": "B+C",
+      "apis": ["SPLL", "Clarke", "Park", "ControllerPI", "ControllerPID", "Controller2p2z", "Controller3p3z", "IPark", "IClarke", "ButterworthLPF::<4>", "ButterworthHPF::<4>", "ChebyshevLPF::<4>", "ChebyshevHPF::<4>"],
+      "layout": {
+        "input_abc": "[va, vb, vc]",
+        "golden_pll": "[frequency, phase, omega, v_alpha, v_beta, phase_error]",
+        "golden_ctrl": "[u_pi, u_pid, u_2p2z, u_3p3z]",
+        "golden_filt": "[butterworth_lpf, butterworth_hpf, chebyshev_lpf, chebyshev_hpf]",
+        "golden_xform": "[park_d, park_q, clarke_zero, iclarke_a, iclarke_b, iclarke_c]"
+      },
+      "params": {
+        "samples": 65536,
+        "fs_hz": 10000,
+        "pll": {"nominal_freq_hz": 50, "kp": 0.02, "ki": 0.2, "k_sogi": 1.414},
+        "filters": {"order": 4, "butterworth_lpf_cutoff_hz": 4000, "butterworth_hpf_cutoff_hz": 4000, "butterworth_hpf_reset_period": 32, "chebyshev_cutoff_hz": 1000, "chebyshev_epsilon": 0.1},
+        "control": {"pi": [0.5, 0.05, -10.0, 10.0], "pid": [1.5, 0.05, 0.01], "cntl_2p2z": [0.3, 0.2, 0.1, 0.2, 0.1, -10.0, 10.0], "cntl_3p3z": [0.15, 0.1, 0.05, 0.01, 0.1, 0.05, 0.01, -10.0, 10.0]},
+        "seed_hex": "0x5eed1b0020260501"
+      },
+      "checks": {"phase_out_of_bounds_count": 0},
+      "inputs": [{"path": "inputs/long_horizon_65k_abc.f32.bin", "type": "f32", "count": 65536, "stride": 3, "bytes": 786432, "sha256": "743322fb71e279414593d20479023e2594237b95fd6e807d6eb71e72cd800a9c", "nan_count": 0, "inf_count": 0, "min": -1.089363456e0, "max": 1.089751124e0}],
+      "outputs": [{"path": "golden/long_horizon_65k_pll.f32.bin", "type": "f32", "count": 65536, "stride": 6, "bytes": 1572864, "sha256": "a071c8af528e4153b7c5f3886a89c41b4ac2467a8334beee3f2257acabf61311", "nan_count": 0, "inf_count": 0, "min": -4.605615234e2, "max": 4.628245239e2}, {"path": "golden/long_horizon_65k_ctrl.f32.bin", "type": "f32", "count": 65536, "stride": 4, "bytes": 1048576, "sha256": "865db07643b08fd211a92257ebd6a7229b425b3c7d771e337aa1315edf17267c", "nan_count": 0, "inf_count": 0, "min": -7.656912327e0, "max": 1.000000000e1}, {"path": "golden/long_horizon_65k_filt.f32.bin", "type": "f32", "count": 65536, "stride": 4, "bytes": 1048576, "sha256": "73556c3bcba1898e631364d68240253fc9c26f84d002d2c1b7a02ff9051d3af5", "nan_count": 0, "inf_count": 0, "min": -1.382709120e8, "max": 1.373930080e8}, {"path": "golden/long_horizon_65k_xform.f32.bin", "type": "f32", "count": 65536, "stride": 6, "bytes": 1572864, "sha256": "2593a09b55bab564b054a45d3aadbcf46c3465f0367ea14f0ecb5d1ba5e1359f", "nan_count": 0, "inf_count": 0, "min": -1.015358543e1, "max": 1.015392780e1}],
+      "notes": "Continuous 65,536-sample closed-loop grid + transform + control + filter pipeline with frequency drift/step, 5th harmonic, and voltage sag. ButterworthHPF uses chunk_reset_period=32 due to upstream sign defect."
+    }
+  ]
+}

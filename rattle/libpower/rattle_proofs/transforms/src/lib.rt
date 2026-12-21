@@ -1,0 +1,173 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Verified Clarke, Amplitude-Invariant Clarke, Park, IPark, and IClarke transforms.
+//!
+//! Preserves exact IEEE-754 evaluation order of `libpower` 0.2.0 (`0 ULP` parity)
+//! alongside 0-axiom AnTT algebraic theorems over ℚ and ℤ (`TransformTheorems.antt`)
+//! proving Clarke/Park orthogonality, $T^{-1}T = I$, and Parseval norm preservation.
+
+use core::num::MaybeNan;
+
+type Num = MaybeNan<f32>;
+
+const TWO_THIRDS_BITS: u32 = 0x3f2a_aaab_u32; // 2.0_f32 / 3.0_f32
+const SQRT3_OVER_2_BITS: u32 = 0x3f5d_b3d7_u32; // 0.8660254037844387_f32
+const TWO_THIRDS_SQRT3_OVER_2_BITS: u32 = 0x3f13_cd3a_u32; // (2.0_f32 / 3.0_f32) * 0.8660254037844387_f32
+const ONE_THIRD_BITS: u32 = 0x3eaa_aaab_u32; // 1.0_f32 / 3.0_f32
+const HALF_BITS: u32 = 0x3f00_0000_u32; // 0.5_f32
+const UPSTREAM_SQRT3_BITS: u32 = 0x3fdd_b22d_u32; // 1.732_f32
+
+#[inline(always)]
+fn mn(x: f32) -> Num
+    ensures { result ≡ specs.canonicalize x }
+{
+    MaybeNan::<f32>::new(x)
+}
+
+#[inline(always)]
+fn to_f32(x: Num) -> f32
+    ensures { specs.canonicalize result ≡ x }
+{
+    f32::from_bits(x.to_bits())
+}
+
+#[inline]
+pub fn clarke(a: f32, b: f32, c: f32) -> [f32; 3]
+    ensures { specs.canon3 result ≡ specs.clarke_spec a b c }
+{
+    let two_thirds = mn(f32::from_bits(TWO_THIRDS_BITS));
+    let two_thirds_s3_2 = mn(f32::from_bits(TWO_THIRDS_SQRT3_OVER_2_BITS));
+    let one_third = mn(f32::from_bits(ONE_THIRD_BITS));
+    let half = mn(f32::from_bits(HALF_BITS));
+
+    let ma = mn(a);
+    let mb = mn(b);
+    let mc = mn(c);
+
+    let alpha = two_thirds * ((ma - half * mb) - half * mc);
+    let beta = two_thirds_s3_2 * (mb - mc);
+    let zero = one_third * ((ma + mb) + mc);
+
+    [to_f32(alpha), to_f32(beta), to_f32(zero)]
+}
+
+#[inline]
+pub fn clarke_amp_inv(a: f32, b: f32, c: f32) -> [f32; 3]
+    ensures { specs.canon3 result ≡ specs.clarke_amp_inv_spec a b c }
+{
+    let s3_2 = mn(f32::from_bits(SQRT3_OVER_2_BITS));
+    let one_third = mn(f32::from_bits(ONE_THIRD_BITS));
+    let half = mn(f32::from_bits(HALF_BITS));
+
+    let ma = mn(a);
+    let mb = mn(b);
+    let mc = mn(c);
+
+    let alpha = (ma - half * mb) - half * mc;
+    let beta = s3_2 * (mb - mc);
+    let zero = one_third * ((ma + mb) + mc);
+
+    [to_f32(alpha), to_f32(beta), to_f32(zero)]
+}
+
+#[inline]
+pub fn park(alpha: f32, beta: f32, sin_t: f32, cos_t: f32) -> [f32; 3]
+    ensures { specs.canon3 result ≡ specs.park_spec alpha beta sin_t cos_t }
+{
+    let ma = mn(alpha);
+    let mb = mn(beta);
+    let ms = mn(sin_t);
+    let mc = mn(cos_t);
+
+    let d = ma * mc + mb * ms;
+    let q = mb * mc - ma * ms;
+    [to_f32(d), to_f32(q), 0.0_f32]
+}
+
+#[inline]
+pub fn ipark(d: f32, q: f32, sin_t: f32, cos_t: f32) -> [f32; 3]
+    ensures { specs.canon3 result ≡ specs.ipark_spec d q sin_t cos_t }
+{
+    let md = mn(d);
+    let mq = mn(q);
+    let ms = mn(sin_t);
+    let mc = mn(cos_t);
+
+    let alpha = md * mc - mq * ms;
+    let beta = mq * mc + md * ms;
+    [to_f32(alpha), to_f32(beta), 0.0_f32]
+}
+
+#[inline]
+pub fn iclarke(alpha: f32, beta: f32) -> [f32; 3]
+    ensures { specs.canon3 result ≡ specs.iclarke_spec alpha beta }
+{
+    let half = mn(f32::from_bits(HALF_BITS));
+    let s3 = mn(f32::from_bits(UPSTREAM_SQRT3_BITS));
+    let ma = mn(alpha);
+    let mb = mn(beta);
+    let neg_a = -ma;
+    let b = half * (neg_a + s3 * mb);
+    let c = half * (neg_a - s3 * mb);
+    [to_f32(ma), to_f32(b), to_f32(c)]
+}
+
+/// Coarse-grained block runner for the Clarke/Park/IPark/IClarke roundtrip benchmark.
+pub fn clarke_park_batch(
+    input: &[[f32; 5]],
+    out_rt: &mut [[f32; 12]],
+    out_ai: &mut [[f32; 3]],
+)
+    ensures len_rt { length out_rt.new ≡ length out_rt.old }
+    ensures len_ai { length out_ai.new ≡ length out_ai.old }
+{
+    let mut n = input.len();
+    if out_rt.len() < n {
+        n = out_rt.len();
+    }
+    if out_ai.len() < n {
+        n = out_ai.len();
+    }
+
+    let mut i: usize = 0;
+    while i < n {
+        let row = input[i];
+        let a = row[0];
+        let b = row[1];
+        let c = row[2];
+        let sin_t = row[3];
+        let cos_t = row[4];
+
+        let cr = clarke(a, b, c);
+        let ai = clarke_amp_inv(a, b, c);
+        let pk = park(cr[0], cr[1], sin_t, cos_t);
+        let ip = ipark(pk[0], pk[1], sin_t, cos_t);
+        let ic = iclarke(ip[0], ip[1]);
+
+        out_ai[i] = ai;
+        out_rt[i] = [
+            cr[0], cr[1], cr[2],
+            pk[0], pk[1], pk[2],
+            ip[0], ip[1], ip[2],
+            ic[0], ic[1], ic[2],
+        ];
+        i += 1;
+    }
+}
+
+#[test]
+fn clarke_park_basic_roundtrip()
+    panics_only_if { ⊤ }
+{
+    let cr = clarke(1.0_f32, -0.5_f32, -0.5_f32);
+    assert!(cr[0] == 1.0_f32);
+    assert!(cr[1] == 0.0_f32);
+    assert!(cr[2] == 0.0_f32);
+    let pk = park(cr[0], cr[1], 0.0_f32, 1.0_f32);
+    assert!(pk[0] == 1.0_f32 && pk[1] == 0.0_f32 && pk[2] == 0.0_f32);
+    let ip = ipark(pk[0], pk[1], 0.0_f32, 1.0_f32);
+    assert!(ip[0] == 1.0_f32 && ip[1] == 0.0_f32 && ip[2] == 0.0_f32);
+    let ic = iclarke(ip[0], ip[1]);
+    assert!(ic[0] == 1.0_f32 && ic[1] == -0.5_f32 && ic[2] == -0.5_f32);
+}

@@ -1,0 +1,207 @@
+//! C ABI bridge for verified `libpower` Rattle kernels (`transforms`, `control`, `pll_iir`, `opt_power`).
+#![targets("x86_64-linux")]
+#![total]
+
+#[unsafe(no_mangle)]
+pub extern "C" fn libpower_transforms_clarke_park_batch(
+    input: &[[f32; 5]],
+    out_rt: &mut [[f32; 12]],
+    out_ai: &mut [[f32; 3]],
+) {
+    transforms::clarke_park_batch(input, out_rt, out_ai);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn libpower_control_loops_batch(
+    pi_state: &mut [f32; 6],
+    pid_state: &mut [f32; 6],
+    pid_first: &mut u32,
+    c2_coeffs: &[f32; 7],
+    c2_state: &mut [f32; 6],
+    c3_coeffs: &[f32; 9],
+    c3_state: &mut [f32; 8],
+    input: &[[f32; 3]],
+    out_pi: &mut [f32],
+    out_pid: &mut [f32],
+    out_2p2z: &mut [f32],
+    out_3p3z: &mut [f32],
+) {
+    if !control::valid_clamp_bounds(pi_state[2], pi_state[3]) {
+        return;
+    }
+    if !control::valid_clamp_bounds(c2_coeffs[5], c2_coeffs[6]) {
+        return;
+    }
+    if !control::valid_clamp_bounds(c3_coeffs[7], c3_coeffs[8]) {
+        return;
+    }
+    control::control_loops_batch(
+        pi_state, pid_state, pid_first,
+        c2_coeffs, c2_state, c3_coeffs, c3_state,
+        input, out_pi, out_pid, out_2p2z, out_3p3z,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn libpower_pll_sogi_batch(
+    state: &mut [f32; 15],
+    v_grid: &[f32],
+    out: &mut [[f32; 6]],
+) {
+    pll_iir::sogi_pll_batch(state, v_grid, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn libpower_iir_filters_batch(
+    blpf: &mut [f32; 12],
+    bhpf: &mut [f32; 12],
+    clpf: &mut [f32; 13],
+    chpf: &mut [f32; 13],
+    bhpf_reset_period: usize,
+    input: &[f32],
+    out_blpf: &mut [f32],
+    out_bhpf: &mut [f32],
+    out_clpf: &mut [f32],
+    out_chpf: &mut [f32],
+) {
+    pll_iir::iir_filters_batch(
+        blpf, bhpf, clpf, chpf, bhpf_reset_period,
+        input, out_blpf, out_bhpf, out_clpf, out_chpf,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn libpower_jury_is_safe_q30(a1: i64, a2: i64) -> u32 {
+    if (a1 < -4_000_000_000_i64) || (a1 > 4_000_000_000_i64)
+        || (a2 < -4_000_000_000_i64) || (a2 > 4_000_000_000_i64)
+    {
+        return 0;
+    }
+    if pll_iir::jury_is_safe_q30(a1, a2) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn libpower_jury_project_q30(a1: i64, a2: i64, out: &mut [i64; 2]) {
+    let (pa1, pa2) = pll_iir::jury_project_q30(a1, a2);
+    out[0] = pa1;
+    out[1] = pa2;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn libpower_opt_clarke_park_batch(
+    input: &[[f32; 5]],
+    out_rt: &mut [[f32; 12]],
+    out_ai: &mut [[f32; 3]],
+) {
+    opt_power::opt_clarke_park_batch(input, out_rt, out_ai);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn libpower_opt_sogi_pll_batch(
+    state: &mut [f32; 15],
+    v_grid: &[f32],
+    out: &mut [[f32; 6]],
+) {
+    opt_power::opt_sogi_pll_batch(state, v_grid, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn libpower_opt_sogi_pll_abc_tile(
+    state: &mut [f32; 15],
+    in_abc: &[[f32; 3]],
+    out_pll: &mut [[f32; 6]],
+    th_out: &mut [f32],
+) {
+    opt_power::opt_sogi_pll_abc_tile(state, in_abc, out_pll, th_out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn libpower_opt_control_loops_batch(
+    pi_state: &mut [f32; 6],
+    pid_state: &mut [f32; 6],
+    pid_first: &mut u32,
+    c2_coeffs: &[f32; 7],
+    c2_state: &mut [f32; 6],
+    c3_coeffs: &[f32; 9],
+    c3_state: &mut [f32; 8],
+    input: &[[f32; 3]],
+    out_pi: &mut [f32],
+    out_pid: &mut [f32],
+    out_2p2z: &mut [f32],
+    out_3p3z: &mut [f32],
+) {
+    if !control::valid_clamp_bounds(pi_state[2], pi_state[3]) {
+        return;
+    }
+    if !control::valid_clamp_bounds(c2_coeffs[5], c2_coeffs[6]) {
+        return;
+    }
+    if !control::valid_clamp_bounds(c3_coeffs[7], c3_coeffs[8]) {
+        return;
+    }
+    opt_power::opt_control_loops_batch(
+        pi_state, pid_state, pid_first,
+        c2_coeffs, c2_state, c3_coeffs, c3_state,
+        input, out_pi, out_pid, out_2p2z, out_3p3z,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn libpower_opt_iir_filters_batch(
+    blpf: &mut [f32; 12],
+    bhpf: &mut [f32; 12],
+    clpf: &mut [f32; 13],
+    chpf: &mut [f32; 13],
+    bhpf_reset_period: usize,
+    input: &[f32],
+    out_blpf: &mut [f32],
+    out_bhpf: &mut [f32],
+    out_clpf: &mut [f32],
+    out_chpf: &mut [f32],
+) {
+    opt_power::opt_iir_filters_batch(
+        blpf, bhpf, clpf, chpf, bhpf_reset_period,
+        input, out_blpf, out_bhpf, out_clpf, out_chpf,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn libpower_opt_grid_stage2_tile(
+    in_abc: &[[f32; 3]],
+    st_in: &[f32],
+    ct_in: &[f32],
+    time_state: &mut [f32; 2],
+    pi_state: &mut [f32; 6],
+    pid_state: &mut [f32; 6],
+    pid_first: &mut u32,
+    c2_coeffs: &[f32; 7],
+    c2_state: &mut [f32; 6],
+    c3_coeffs: &[f32; 9],
+    c3_state: &mut [f32; 8],
+    blpf: &mut [f32; 12],
+    bhpf: &mut [f32; 12],
+    clpf: &mut [f32; 13],
+    chpf: &mut [f32; 13],
+    bhpf_phase: &mut [usize; 2],
+    out_ctrl: &mut [[f32; 4]],
+    out_filt: &mut [[f32; 4]],
+    out_xform: &mut [[f32; 6]],
+    last_clarke: &mut [f32; 3],
+) {
+    if !control::valid_clamp_bounds(pi_state[2], pi_state[3]) {
+        return;
+    }
+    if !control::valid_clamp_bounds(c2_coeffs[5], c2_coeffs[6]) {
+        return;
+    }
+    if !control::valid_clamp_bounds(c3_coeffs[7], c3_coeffs[8]) {
+        return;
+    }
+    opt_power::opt_grid_stage2_tile(
+        in_abc, st_in, ct_in, time_state,
+        pi_state, pid_state, pid_first,
+        c2_coeffs, c2_state, c3_coeffs, c3_state,
+        blpf, bhpf, clpf, chpf, bhpf_phase,
+        out_ctrl, out_filt, out_xform, last_clarke,
+    );
+}

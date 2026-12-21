@@ -1,0 +1,22 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use List
+pub from RattleFloats.Proofs.Bounds use ◌≤ᶠ◌
+pub from RattleFloats.Value use IsFinite
+pub from RattleIeee.Float use Float, canonicalize
+from RattleIeee.Float use fin
+from RattleIntegers.Integer use pos
+pub from RattleSep.Proofs.Ieee.Class use NotNan
+from native.List use get_or
+from std.Bool use false
+
+abbrev pub fzero : Float
+fzero = fin false 0 (pos 0)
+
+abbrev pub raw_at : List Float → ℕ → Float
+raw_at xs k = get_or xs k fzero
+
+abbrev pub ValidBounds : Float → Float → Type 0
+ValidBounds lo hi = IsFinite lo × IsFinite hi × (lo ≤ᶠ hi)
+
+abbrev pub ClampedIn : Float → Float → Float → Type 0
+ClampedIn lo hi x = IsFinite x × (lo ≤ᶠ x) × (x ≤ᶠ hi)

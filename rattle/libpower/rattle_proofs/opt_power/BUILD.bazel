@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "opt_power",
+    visibility = ["//libpower:__subpackages__"],
+    deps = [
+        "//libpower/control",
+        "//libpower/pll_iir",
+        "//libpower/transforms",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "opt_power_test",
+    size = "small",
+    crate = ":opt_power",
+)

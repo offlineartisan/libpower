@@ -1,0 +1,61 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.control.crate.needs use
+    clamp_f32-returns-clause-bounded-goal, clamp_f32-returns-clause-not_nan-goal
+from Rattle.control.specs use ClampedIn, IsFinite, NotNan, ValidBounds, ◌≤ᶠ◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from RattleFloats.Ieee use Float, binary32, fin, inf, nan, of_bits
+from RattleFloats.Proofs.Bounds use finite_between, true_of_T
+from RattleFloats.Proofs.FloatOps use le_iff
+from RattleFloats.Value use val
+from native.List use elements, get_elem?-eq-get_or, lengths
+from reals.Rational.RatLaws use ℚ_algebra
+from reals.Solver.Order use ≤_refl
+from std.Bool use false≢true
+from std.Logic use inl, inr
+from std.Path use subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, elements, lengths, get_elem?-eq-get_or)
+
+finite_to_not_nan : (x : Float) → IsFinite x → NotNan x
+finite_to_not_nan (fin _ _ _) _ = tt
+finite_to_not_nan (inf _) never = absurd never
+finite_to_not_nan (nan _ _ _) never = absurd never
+
+le_refl_finite : (x : Float) → IsFinite x → x ≤ᶠ x
+le_refl_finite x fx = true_of_T _ ((le_iff x x fx fx).1 (≤_refl ℚ_algebra (val x)))
+
+pub clamp_f32-returns-clause-bounded {𝓁} : clamp_f32-returns-clause-bounded-goal {𝓁}
+clamp_f32-returns-clause-bounded known =
+    let lo = known.args.lo in
+    let hi = known.args.hi in
+    let v = known.args.v in
+    let lo_fin : IsFinite lo = known.requires.bounds.0 in
+    let hi_fin : IsFinite hi = known.requires.bounds.1 in
+    let ord : lo ≤ᶠ hi = known.requires.bounds.2 in
+    elim known.if-v-lo.branch [
+      | inl ge ↦
+          elim ge.if-v-hi.branch [
+            | inl le ↦
+                let fin_v : IsFinite v = finite_between lo hi v lo_fin hi_fin ge.if-v-lo.is le.if-v-hi.is in
+                subst (ClampedIn lo hi) (sym (ge.value-is ∙ le.value-is))
+                  (fin_v, ge.if-v-lo.is, le.if-v-hi.is)
+            | inr gt ↦
+                subst (ClampedIn lo hi) (sym (ge.value-is ∙ gt.value-is))
+                  (hi_fin, ord, le_refl_finite hi hi_fin)
+          ]
+      | inr ng ↦
+          elim ng.if-v-lo-else-v-lo.branch [
+            | inl lt ↦
+                subst (ClampedIn lo hi) (sym (ng.value-is ∙ lt.value-is))
+                  (lo_fin, le_refl_finite lo lo_fin, ord)
+            | inr nan_case ↦
+                subst (ClampedIn lo hi) (sym (ng.value-is ∙ nan_case.value-is))
+                  (hi_fin, ord, le_refl_finite hi hi_fin)
+          ]
+    ]
+
+pub clamp_f32-returns-clause-not_nan {𝓁} : clamp_f32-returns-clause-not_nan-goal {𝓁}
+clamp_f32-returns-clause-not_nan known =
+    finite_to_not_nan _ (clamp_f32-returns-clause-bounded known).0

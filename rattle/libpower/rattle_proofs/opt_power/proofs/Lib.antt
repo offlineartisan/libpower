@@ -1,0 +1,19 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.opt_power.crate.needs use opt_iir_filters_batch-loop-start-preserved-goal
+from RattleIntegers.Proofs.Integer use integers
+from native.List use elements, get_elem?-eq-get_or, lengths
+
+pub ruleset default_tactic = (with_elements, elements, lengths, get_elem?-eq-get_or, integers)
+
+pub opt_iir_filters_batch-loop-start-preserved {𝓁} : opt_iir_filters_batch-loop-start-preserved-goal {𝓁}
+opt_iir_filters_batch-loop-start-preserved known =
+    ( omega
+    , omega
+    , grind only (lengths, known.loop-t.invariant)
+    , grind only (lengths, known.loop-t.invariant)
+    , grind only (lengths, known.loop-t.invariant)
+    , grind only (lengths, known.loop-t.invariant)
+    )

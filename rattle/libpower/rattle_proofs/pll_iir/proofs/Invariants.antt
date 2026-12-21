@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.pll_iir.crate.given use iir_filters_batch-given, sogi_pll_batch-given, wrap_phase-given
+from Rattle.pll_iir.specs use PhaseInRange
+from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌, ◌≡◌
+
+abbrev pub wrap_phase {𝓁} : wrap_phase-given {𝓁, _}
+wrap_phase = record {
+  loop-th = λ now. now.k ≤ 16;
+  loop-th-measure = λ now. 16 - now.k;
+  loop-th-2 = λ now. now.m ≤ 16;
+  loop-th-2-measure = λ now. 16 - now.m;
+}
+
+abbrev pub sogi_pll_batch {𝓁} : sogi_pll_batch-given {𝓁, _}
+sogi_pll_batch = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × PhaseInRange now.theta
+    × (length now.out.old ≡ length now.args.out.old);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub iir_filters_batch {𝓁} : iir_filters_batch-given {𝓁, _}
+iir_filters_batch = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × (length now.out_blpf.old ≡ length now.args.out_blpf.old)
+    × (length now.out_bhpf.old ≡ length now.args.out_bhpf.old)
+    × (length now.out_clpf.old ≡ length now.args.out_clpf.old)
+    × (length now.out_chpf.old ≡ length now.args.out_chpf.old);
+  loop-i-measure = λ now. now.n - now.i;
+}

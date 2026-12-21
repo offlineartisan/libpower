@@ -1,0 +1,92 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.opt_power.crate.given use
+    opt_clarke_park_batch-given, opt_control_loops_batch-given, opt_grid_iir_fused_f32x4-given,
+    opt_grid_xform_ctrl_fused-given, opt_iir_filters_batch-given, opt_sogi_pll_abc_tile-given,
+    opt_sogi_pll_batch-given
+from Rattle.opt_power.specs use PhaseInRange
+from RattleGenerated.Prelude use length, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌
+
+abbrev pub opt_clarke_park_batch {𝓁} : opt_clarke_park_batch-given {𝓁, _}
+opt_clarke_park_batch = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × (length now.out_rt.old ≡ length now.args.out_rt.old)
+    × (length now.out_ai.old ≡ length now.args.out_ai.old);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub opt_sogi_pll_batch {𝓁} : opt_sogi_pll_batch-given {𝓁, _}
+opt_sogi_pll_batch = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × PhaseInRange now.theta
+    × (length now.out.old ≡ length now.args.out.old);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub opt_sogi_pll_abc_tile {𝓁} : opt_sogi_pll_abc_tile-given {𝓁, _}
+opt_sogi_pll_abc_tile = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × PhaseInRange now.theta
+    × (length now.out_pll.old ≡ length now.args.out_pll.old)
+    × (length now.th_out.old ≡ length now.args.th_out.old);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub opt_control_loops_batch {𝓁} : opt_control_loops_batch-given {𝓁, _}
+opt_control_loops_batch = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × (length now.out_pi.old ≡ length now.args.out_pi.old)
+    × (length now.out_pid.old ≡ length now.args.out_pid.old)
+    × (length now.out_2p2z.old ≡ length now.args.out_2p2z.old)
+    × (length now.out_3p3z.old ≡ length now.args.out_3p3z.old);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub opt_iir_filters_batch {𝓁} : opt_iir_filters_batch-given {𝓁, _}
+opt_iir_filters_batch = record {
+  loop-start = λ now.
+    (now.start ≤ now.n)
+    × (0 < now.chunk_size)
+    × (length now.out_blpf.old ≡ length now.args.out_blpf.old)
+    × (length now.out_bhpf.old ≡ length now.args.out_bhpf.old)
+    × (length now.out_clpf.old ≡ length now.args.out_clpf.old)
+    × (length now.out_chpf.old ≡ length now.args.out_chpf.old);
+  loop-start-measure = λ now. now.n - now.start;
+  loop-t = λ now.
+    (now.start < now.t)
+    × (now.t ≤ now.end)
+    × (now.end ≤ now.n)
+    × (length now.out_blpf.old ≡ length now.args.out_blpf.old)
+    × (length now.out_bhpf.old ≡ length now.args.out_bhpf.old)
+    × (length now.out_clpf.old ≡ length now.args.out_clpf.old)
+    × (length now.out_chpf.old ≡ length now.args.out_chpf.old);
+  loop-t-measure = λ now. now.end - now.t;
+}
+
+abbrev pub opt_grid_xform_ctrl_fused {𝓁} : opt_grid_xform_ctrl_fused-given {𝓁, _}
+opt_grid_xform_ctrl_fused = record {
+  loop-i = λ now.
+    (now.i ≤ now.args.n)
+    × (length now.out_ctrl.old ≡ length now.args.out_ctrl.old)
+    × (length now.out_xform.old ≡ length now.args.out_xform.old);
+  loop-i-measure = λ now. now.args.n - now.i;
+}
+
+abbrev pub opt_grid_iir_fused_f32x4 {𝓁} : opt_grid_iir_fused_f32x4-given {𝓁, _}
+opt_grid_iir_fused_f32x4 = record {
+  loop-start = λ now.
+    (now.start ≤ now.args.n)
+    × (length now.out_filt.old ≡ length now.args.out_filt.old);
+  loop-start-measure = λ now. now.args.n - now.start;
+  loop-t = λ now.
+    (now.start < now.t)
+    × (now.t ≤ now.end)
+    × (now.end ≤ now.args.n)
+    × (length now.out_filt.old ≡ length now.args.out_filt.old);
+  loop-t-measure = λ now. now.end - now.t;
+}

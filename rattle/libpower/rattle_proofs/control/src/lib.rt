@@ -1,0 +1,283 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Verified PI, PID, 2P2Z, and 3P3Z power-electronics controllers.
+//!
+//! Proves IEEE-754 output saturation bounds (`min <= out <= max`), `IsFinite`,
+//! and `NotNan` on `clamp_f32`, `pi_step`, `c2p2z_step`, and `c3p3z_step`,
+//! while preserving exact `0 ULP` arithmetic order of `libpower` 0.2.0.
+
+use core::num::MaybeNan;
+
+type Num = MaybeNan<f32>;
+
+const F32_MIN_FINITE_BITS: u32 = 0xff7f_ffff_u32; // -f32::MAX
+const F32_MAX_FINITE_BITS: u32 = 0x7f7f_ffff_u32; // +f32::MAX
+
+#[inline(always)]
+fn mn(x: f32) -> Num
+    ensures { result ≡ specs.canonicalize x }
+{
+    MaybeNan::<f32>::new(x)
+}
+
+#[inline(always)]
+fn to_f32(x: Num) -> f32
+    ensures { specs.canonicalize result ≡ x }
+{
+    f32::from_bits(x.to_bits())
+}
+
+/// Runtime guard proving that `[lo, hi]` is a finite, ordered interval.
+#[inline]
+pub fn valid_clamp_bounds(lo: f32, hi: f32) -> bool
+    ensures ok { result ≡ true → specs.ValidBounds lo hi }
+{
+    let fmin = f32::from_bits(F32_MIN_FINITE_BITS);
+    let fmax = f32::from_bits(F32_MAX_FINITE_BITS);
+    if lo >= fmin {
+        if lo <= fmax {
+            if hi >= fmin {
+                if hi <= fmax {
+                    lo <= hi
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+/// Proved NaN-safe clamp matching `v.min(hi).max(lo)` on all finite/Inf/NaN inputs
+/// when `[lo, hi]` is finite and ordered.
+#[inline]
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32
+    requires bounds { specs.ValidBounds lo hi }
+    ensures bounded { specs.ClampedIn lo hi result }
+    ensures not_nan { specs.NotNan result }
+{
+    if v >= lo {
+        if v <= hi {
+            v
+        } else {
+            hi
+        }
+    } else if v < lo {
+        lo
+    } else {
+        hi
+    }
+}
+
+/// Single step of `ControllerPI` with anti-windup and proved saturation bounds.
+/// `state = [kp, ki, u_min, u_max, i1, w1]`.
+#[inline]
+pub fn pi_step(state: &mut [f32; 6], ref_in: f32, fdbk: f32) -> f32
+    requires bounds { specs.ValidBounds (specs.raw_at state.old 2) (specs.raw_at state.old 3) }
+    ensures bounded { specs.ClampedIn (specs.raw_at state.old 2) (specs.raw_at state.old 3) result }
+    ensures not_nan { specs.NotNan result }
+    ensures keep_bounds {
+        (specs.raw_at state.new 2 ≡ specs.raw_at state.old 2)
+        × (specs.raw_at state.new 3 ≡ specs.raw_at state.old 3)
+    }
+{
+    let kp = mn(state[0]);
+    let ki = mn(state[1]);
+    let u_min = state[2];
+    let u_max = state[3];
+    let i1 = mn(state[4]);
+    let w1 = mn(state[5]);
+
+    let error = mn(ref_in) - mn(fdbk);
+    let up = kp * error;
+    let ui = (i1 + (ki * error)) + w1;
+    let v1 = up + ui;
+    let out = clamp_f32(to_f32(v1), u_min, u_max);
+    let w1_next = mn(out) - v1;
+
+    state[4] = to_f32(ui);
+    state[5] = to_f32(w1_next);
+    out
+}
+
+/// Single step of `ControllerPID`.
+/// `state = [kp, ki, kd, last_pos, prev_t, cum_err]`.
+#[inline]
+pub fn pid_step(
+    state: &mut [f32; 6],
+    first_pass: &mut u32,
+    setpoint: f32,
+    current_position: f32,
+    current_time: f32,
+) -> f32 {
+    let dt = to_f32(mn(current_time) - mn(state[4]));
+    if dt <= 0.0_f32 {
+        return 0.0_f32;
+    }
+
+    let kp = mn(state[0]);
+    let ki = mn(state[1]);
+    let kd = mn(state[2]);
+    let last_pos = mn(state[3]);
+    let cum_err_old = mn(state[5]);
+
+    let error = mn(setpoint) - mn(current_position);
+    let cum_err = cum_err_old + error * mn(dt);
+    let delta_pos = mn(current_position) - last_pos;
+
+    state[3] = current_position;
+    state[4] = current_time;
+    state[5] = to_f32(cum_err);
+
+    let p_term = kp * error;
+    let i_term = ki * cum_err;
+    let d_term = if *first_pass != 0 {
+        mn(0.0_f32)
+    } else {
+        (kd * delta_pos) / mn(dt)
+    };
+    *first_pass = 0;
+
+    to_f32((p_term + i_term) + d_term)
+}
+
+/// Single step of `Controller2p2z` with proved saturation bounds.
+/// `coeffs = [b2, b1, b0, a2, a1, min, max]`.
+/// `state  = [errn, errn1, errn2, out, out1, out2]`.
+#[inline]
+pub fn c2p2z_step(coeffs: &[f32; 7], state: &mut [f32; 6], ref_in: f32, fdbk: f32) -> f32
+    requires bounds { specs.ValidBounds (specs.raw_at coeffs.now 5) (specs.raw_at coeffs.now 6) }
+    ensures bounded { specs.ClampedIn (specs.raw_at coeffs.now 5) (specs.raw_at coeffs.now 6) result }
+    ensures not_nan { specs.NotNan result }
+{
+    let errn2 = mn(state[1]);
+    let errn1 = mn(state[0]);
+    let errn = mn(ref_in) - mn(fdbk);
+
+    let out2 = mn(state[4]);
+    let out1 = mn(state[3]);
+
+    let raw = (((mn(coeffs[0]) * errn2 + mn(coeffs[1]) * errn1) + mn(coeffs[2]) * errn)
+        + mn(coeffs[3]) * out2)
+        + mn(coeffs[4]) * out1;
+
+    let out = clamp_f32(to_f32(raw), coeffs[5], coeffs[6]);
+
+    state[0] = to_f32(errn);
+    state[1] = to_f32(errn1);
+    state[2] = to_f32(errn2);
+    state[3] = out;
+    state[4] = to_f32(out1);
+    state[5] = to_f32(out2);
+    out
+}
+
+/// Single step of `Controller3p3z` with proved saturation bounds.
+/// `coeffs = [b3, b2, b1, b0, a3, a2, a1, min, max]`.
+/// `state  = [errn, errn1, errn2, errn3, out, out1, out2, out3]`.
+#[inline]
+pub fn c3p3z_step(coeffs: &[f32; 9], state: &mut [f32; 8], ref_in: f32, fdbk: f32) -> f32
+    requires bounds { specs.ValidBounds (specs.raw_at coeffs.now 7) (specs.raw_at coeffs.now 8) }
+    ensures bounded { specs.ClampedIn (specs.raw_at coeffs.now 7) (specs.raw_at coeffs.now 8) result }
+    ensures not_nan { specs.NotNan result }
+{
+    let errn3 = mn(state[2]);
+    let errn2 = mn(state[1]);
+    let errn1 = mn(state[0]);
+    let errn = mn(ref_in) - mn(fdbk);
+
+    let out3 = mn(state[6]);
+    let out2 = mn(state[5]);
+    let out1 = mn(state[4]);
+
+    let raw = (((((mn(coeffs[0]) * errn3 + mn(coeffs[1]) * errn2) + mn(coeffs[2]) * errn1)
+        + mn(coeffs[3]) * errn)
+        + mn(coeffs[4]) * out3)
+        + mn(coeffs[5]) * out2)
+        + mn(coeffs[6]) * out1;
+
+    let out = clamp_f32(to_f32(raw), coeffs[7], coeffs[8]);
+
+    state[0] = to_f32(errn);
+    state[1] = to_f32(errn1);
+    state[2] = to_f32(errn2);
+    state[3] = to_f32(errn3);
+    state[4] = out;
+    state[5] = to_f32(out1);
+    state[6] = to_f32(out2);
+    state[7] = to_f32(out3);
+    out
+}
+
+/// Coarse-grained block runner for PI, PID, 2P2Z, and 3P3Z control loops.
+pub fn control_loops_batch(
+    pi_state: &mut [f32; 6],
+    pid_state: &mut [f32; 6],
+    pid_first: &mut u32,
+    c2_coeffs: &[f32; 7],
+    c2_state: &mut [f32; 6],
+    c3_coeffs: &[f32; 9],
+    c3_state: &mut [f32; 8],
+    input: &[[f32; 3]],
+    out_pi: &mut [f32],
+    out_pid: &mut [f32],
+    out_2p2z: &mut [f32],
+    out_3p3z: &mut [f32],
+)
+    requires pi_bounds { specs.ValidBounds (specs.raw_at pi_state.old 2) (specs.raw_at pi_state.old 3) }
+    requires c2_bounds { specs.ValidBounds (specs.raw_at c2_coeffs.now 5) (specs.raw_at c2_coeffs.now 6) }
+    requires c3_bounds { specs.ValidBounds (specs.raw_at c3_coeffs.now 7) (specs.raw_at c3_coeffs.now 8) }
+    ensures len_pi { length out_pi.new ≡ length out_pi.old }
+    ensures len_pid { length out_pid.new ≡ length out_pid.old }
+    ensures len_2p2z { length out_2p2z.new ≡ length out_2p2z.old }
+    ensures len_3p3z { length out_3p3z.new ≡ length out_3p3z.old }
+{
+    let mut n = input.len();
+    if out_pi.len() < n {
+        n = out_pi.len();
+    }
+    if out_pid.len() < n {
+        n = out_pid.len();
+    }
+    if out_2p2z.len() < n {
+        n = out_2p2z.len();
+    }
+    if out_3p3z.len() < n {
+        n = out_3p3z.len();
+    }
+
+    let mut i: usize = 0;
+    while i < n {
+        let row = input[i];
+        let ref_in = row[0];
+        let fdbk = row[1];
+        let cur_t = row[2];
+
+        out_pi[i] = pi_step(pi_state, ref_in, fdbk);
+        out_pid[i] = pid_step(pid_state, pid_first, ref_in, fdbk, cur_t);
+        out_2p2z[i] = c2p2z_step(c2_coeffs, c2_state, ref_in, fdbk);
+        out_3p3z[i] = c3p3z_step(c3_coeffs, c3_state, ref_in, fdbk);
+        i += 1;
+    }
+}
+
+#[test]
+fn control_saturation_and_nan_safety()
+    panics_only_if { ⊤ }
+{
+    assert!(valid_clamp_bounds(-10.0_f32, 10.0_f32));
+    assert!(clamp_f32(25.0_f32, -10.0_f32, 10.0_f32) == 10.0_f32);
+    assert!(clamp_f32(-25.0_f32, -10.0_f32, 10.0_f32) == -10.0_f32);
+    assert!(clamp_f32(3.5_f32, -10.0_f32, 10.0_f32) == 3.5_f32);
+    assert!(clamp_f32(f32::from_bits(0x7fc0_0000_u32), -10.0_f32, 10.0_f32) == 10.0_f32);
+
+    let mut pi = [0.5_f32, 0.05_f32, -10.0_f32, 10.0_f32, 0.0_f32, 0.0_f32];
+    let y = pi_step(&mut pi, 100.0_f32, 0.0_f32);
+    assert!(y == 10.0_f32);
+}

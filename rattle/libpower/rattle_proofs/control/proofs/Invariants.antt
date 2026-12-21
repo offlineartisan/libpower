@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.control.crate.given use control_loops_batch-given
+from Rattle.control.specs use ValidBounds, raw_at
+from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌, ◌≡◌
+
+abbrev pub control_loops_batch {𝓁} : control_loops_batch-given {𝓁, _}
+control_loops_batch = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × ValidBounds (raw_at now.pi_state.old 2) (raw_at now.pi_state.old 3)
+    × (length now.out_pi.old ≡ length now.args.out_pi.old)
+    × (length now.out_pid.old ≡ length now.args.out_pid.old)
+    × (length now.out_2p2z.old ≡ length now.args.out_2p2z.old)
+    × (length now.out_3p3z.old ≡ length now.args.out_3p3z.old);
+  loop-i-measure = λ now. now.n - now.i;
+}

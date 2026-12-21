@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.transforms.crate.given use clarke_park_batch-given
+from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌, ◌≡◌
+
+abbrev pub clarke_park_batch {𝓁} : clarke_park_batch-given {𝓁, _}
+clarke_park_batch = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × (length now.out_rt.old ≡ length now.args.out_rt.old)
+    × (length now.out_ai.old ≡ length now.args.out_ai.old);
+  loop-i-measure = λ now. now.n - now.i;
+}

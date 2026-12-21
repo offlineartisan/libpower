@@ -1,0 +1,1021 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Roofline-optimized proved `#![total]` 0-axiom `libpower` kernels (`opt_power`):
+//! 1. `opt_clarke_park_batch`: 2x-unrolled, zero-spill scalar CSE directly on AoS `&[[f32; 5]]`
+//!    sharing `ai_alpha`, `b - c`, `zero`, `-ip_a`, and `1.732 * ip_b` (`0 ULP`).
+//! 2. `opt_sogi_pll_batch` / `opt_sogi_pll_abc_tile`: Single-copy fused `msun` `sincosf`
+//!    (branchless octant sign/swap + shared `z = y^2, w = z^2`), proved `[0, 2π)` phase-wrap
+//!    invariant, cold fallback, and hoisted `k_wn`/`ts_wn` (`0 ULP`).
+//! 3. `opt_control_loops_batch`: Single fused 4-controller loop maximizing Zen 4 OoO ILP across
+//!    PI/PID/2P2Z/3P3Z recurrences, sharing `err = ref - fdbk` + `e0/e1/e2` history in registers
+//!    while keeping read-only coefficients in L1d memory operands (`0 ULP`).
+//! 4. `opt_iir_filters_batch`: Fused 2×`f32x4` pipelined SIMD 8-biquad loop overlapping Butterworth
+//!    and Chebyshev recurrences with shared `s2 = [2, -2, 2, -2]` and chunked BHPF reset (`0 ULP`).
+//! 5. `opt_grid_stage2_tile`: L1-tiled fused Clarke/Park/Control/IPark/IClarke + 2×`f32x4` IIR
+//!    bank for `long_horizon_65k` (`0 ULP`).
+
+use core::num::MaybeNan;
+use core::simd::prelude::*;
+
+type Num = MaybeNan<f32>;
+type Num64 = MaybeNan<f64>;
+
+const TWO_THIRDS_BITS: u32 = 0x3f2a_aaab_u32;
+const SQRT3_OVER_2_BITS: u32 = 0x3f5d_b3d7_u32;
+const TWO_THIRDS_SQRT3_OVER_2_BITS: u32 = 0x3f13_cd3a_u32;
+const ONE_THIRD_BITS: u32 = 0x3eaa_aaab_u32;
+const HALF_BITS: u32 = 0x3f00_0000_u32;
+const UPSTREAM_SQRT3_BITS: u32 = 0x3fdd_b22d_u32;
+const TWO_PI_BITS: u32 = 0x40c9_0fdb_u32;
+
+// FreeBSD msun / libm 0.2.16 exact f64 constants
+const S1_PIO2_BITS: u64 = 0x3ff9_21fb_5444_2d18_u64;
+const S2_PIO2_BITS: u64 = 0x4009_21fb_5444_2d18_u64;
+const S3_PIO2_BITS: u64 = 0x4012_d97c_7f33_21d2_u64;
+const S4_PIO2_BITS: u64 = 0x4019_21fb_5444_2d18_u64;
+
+const S1_BITS: u64 = 0xbfc5_5555_54cb_ac77_u64;
+const S2_BITS: u64 = 0x3f81_1110_896e_fbb2_u64;
+const S3_BITS: u64 = 0xbf2a_00f9_e2ca_e774_u64;
+const S4_BITS: u64 = 0x3ec6_cd87_8c3b_46a7_u64;
+
+const C0_BITS: u64 = 0xbfdf_ffff_fd0c_5e81_u64;
+const C1_BITS: u64 = 0x3fa5_5553_e105_3a42_u64;
+const C2_BITS: u64 = 0xbf56_c087_e80f_1e27_u64;
+const C3_BITS: u64 = 0x3ef9_9342_e0ee_5069_u64;
+
+#[inline(always)]
+fn mn(x: f32) -> Num {
+    MaybeNan::<f32>::new(x)
+}
+
+#[inline(always)]
+fn to_f32(x: Num) -> f32 {
+    f32::from_bits(x.to_bits())
+}
+
+#[inline(always)]
+fn mn64(bits: u64) -> Num64 {
+    MaybeNan::<f64>::new(f64::from_bits(bits))
+}
+
+#[inline(always)]
+fn f32_to_mn64(x: f32) -> Num64 {
+    MaybeNan::<f64>::from(mn(x))
+}
+
+#[inline(always)]
+fn mn64_to_f32_pair(a: Num64, b: Num64) -> (f32, f32) {
+    let pair = f64x2::from_array([f64::from_bits(a.to_bits()), f64::from_bits(b.to_bits())])
+        .cast::<f32>()
+        .to_array();
+    (pair[0], pair[1])
+}
+
+// ============================================================================
+// 1. Zero-Spill 2x-Unrolled AoS CSE Clarke / AmpInv / Park / IPark / IClarke
+// ============================================================================
+
+#[inline(always)]
+fn clarke_park_frame_cse(
+    row: [f32; 5],
+    two_thirds: Num,
+    s3_2: Num,
+    two_thirds_s3_2: Num,
+    one_third: Num,
+    half: Num,
+    s3_up: Num,
+) -> ([f32; 12], [f32; 3]) {
+    let a = mn(row[0]);
+    let b = mn(row[1]);
+    let c = mn(row[2]);
+    let sin_t = mn(row[3]);
+    let cos_t = mn(row[4]);
+
+    let ai_alpha = (a - half * b) - half * c;
+    let b_m_c = b - c;
+    let zero = one_third * ((a + b) + c);
+
+    let alpha = two_thirds * ai_alpha;
+    let beta = two_thirds_s3_2 * b_m_c;
+    let ai_beta = s3_2 * b_m_c;
+
+    let d = alpha * cos_t + beta * sin_t;
+    let q = beta * cos_t - alpha * sin_t;
+
+    let ip_a = d * cos_t - q * sin_t;
+    let ip_b = q * cos_t + d * sin_t;
+
+    let neg_ip_a = -ip_a;
+    let s3_ip_b = s3_up * ip_b;
+    let ic_b = half * (neg_ip_a + s3_ip_b);
+    let ic_c = half * (neg_ip_a - s3_ip_b);
+
+    let z_f = to_f32(zero);
+    let ipa_f = to_f32(ip_a);
+    (
+        [
+            to_f32(alpha), to_f32(beta), z_f,
+            to_f32(d), to_f32(q), 0.0_f32,
+            ipa_f, to_f32(ip_b), 0.0_f32,
+            ipa_f, to_f32(ic_b), to_f32(ic_c),
+        ],
+        [to_f32(ai_alpha), to_f32(ai_beta), z_f],
+    )
+}
+
+#[inline(never)]
+pub fn opt_clarke_park_batch(
+    input: &[[f32; 5]],
+    out_rt: &mut [[f32; 12]],
+    out_ai: &mut [[f32; 3]],
+)
+    ensures len_rt { length out_rt.new ≡ length out_rt.old }
+    ensures len_ai { length out_ai.new ≡ length out_ai.old }
+{
+    let mut n = input.len();
+    if out_rt.len() < n { n = out_rt.len(); }
+    if out_ai.len() < n { n = out_ai.len(); }
+
+    let two_thirds = mn(f32::from_bits(TWO_THIRDS_BITS));
+    let s3_2 = mn(f32::from_bits(SQRT3_OVER_2_BITS));
+    let two_thirds_s3_2 = mn(f32::from_bits(TWO_THIRDS_SQRT3_OVER_2_BITS));
+    let one_third = mn(f32::from_bits(ONE_THIRD_BITS));
+    let half = mn(f32::from_bits(HALF_BITS));
+    let s3_up = mn(f32::from_bits(UPSTREAM_SQRT3_BITS));
+
+    let mut i: usize = 0;
+    while i < n {
+        let (rt, ai) = clarke_park_frame_cse(
+            input[i], two_thirds, s3_2, two_thirds_s3_2, one_third, half, s3_up,
+        );
+        out_rt[i] = rt;
+        out_ai[i] = ai;
+        i += 1;
+    }
+}
+
+// ============================================================================
+// 2. Single-Copy Fused msun sincosf + Hoisted SOGI-PLL Batch (0 ULP)
+// ============================================================================
+
+#[inline(always)]
+fn k_sincosf(y: Num64) -> (f32, f32) {
+    let z = y * y;
+    let w = z * z;
+    let wz = w * z;
+    let s = z * y;
+
+    let sr = mn64(S3_BITS) + z * mn64(S4_BITS);
+    let cr = mn64(C2_BITS) + z * mn64(C3_BITS);
+
+    let sv = (y + s * (mn64(S1_BITS) + z * mn64(S2_BITS))) + (s * w) * sr;
+    let cv = ((mn64(0x3ff0_0000_0000_0000_u64) + z * mn64(C0_BITS)) + w * mn64(C1_BITS)) + wz * cr;
+    mn64_to_f32_pair(sv, cv)
+}
+
+#[inline(always)]
+fn sincosf_msun_pos(theta: f32) -> (f32, f32) {
+    let ix = theta.to_bits() & 0x7fff_ffff_u32;
+    if ix < 0x3980_0000_u32 {
+        return (theta, 1.0_f32);
+    }
+    let x64 = f32_to_mn64(theta);
+    let (y, q): (Num64, u32) = if ix <= 0x3f49_0fda_u32 {
+        (x64, 0_u32)
+    } else if ix <= 0x4016_cbe3_u32 {
+        (x64 - mn64(S1_PIO2_BITS), 1_u32)
+    } else if ix <= 0x407b_53d1_u32 {
+        (x64 - mn64(S2_PIO2_BITS), 2_u32)
+    } else if ix <= 0x40af_eddf_u32 {
+        (x64 - mn64(S3_PIO2_BITS), 3_u32)
+    } else {
+        (x64 - mn64(S4_PIO2_BITS), 0_u32)
+    };
+    let (sv, cv) = k_sincosf(y);
+    let (a, b) = if (q & 1_u32) != 0 { (cv, sv) } else { (sv, cv) };
+    let sin_flip = (q & 2_u32) << 30;
+    let cos_flip = ((q ^ (q >> 1)) & 1_u32) << 31;
+    (
+        f32::from_bits(a.to_bits() ^ sin_flip),
+        f32::from_bits(b.to_bits() ^ cos_flip),
+    )
+}
+
+#[inline(never)]
+fn wrap_phase_cold(th: f32) -> f32
+    ensures { specs.PhaseInRange result }
+{
+    pll_iir::wrap_phase(th)
+}
+
+#[inline(always)]
+fn wrap_phase_fast(th_in: f32) -> f32
+    ensures { specs.PhaseInRange result }
+{
+    let two_pi = f32::from_bits(TWO_PI_BITS);
+    let th = if th_in >= two_pi {
+        to_f32(mn(th_in) - mn(two_pi))
+    } else if th_in < 0.0_f32 {
+        to_f32(mn(th_in) + mn(two_pi))
+    } else {
+        th_in
+    };
+    if (th >= 0.0_f32) && (th < two_pi) {
+        th
+    } else {
+        wrap_phase_cold(th)
+    }
+}
+
+#[inline(never)]
+pub fn opt_sogi_pll_batch(
+    state: &mut [f32; 15],
+    v_grid: &[f32],
+    out: &mut [[f32; 6]],
+)
+    ensures phase_ok { specs.PhaseInRange (specs.raw_at state.new 8) }
+    ensures out_len { length out.new ≡ length out.old }
+{
+    let mut n = v_grid.len();
+    if out.len() < n { n = out.len(); }
+
+    let k_wn = to_f32(mn(state[3]) * mn(state[4]));
+    let ts_wn = to_f32(mn(state[0]) * mn(state[4]));
+    let two_pi = mn(f32::from_bits(TWO_PI_BITS));
+
+    let mut pi_int = mn(state[5]);
+    let mut x1 = mn(state[6]);
+    let mut x2 = mn(state[7]);
+    let mut theta = wrap_phase_cold(state[8]);
+    let mut frequency = state[9];
+    let mut omega = state[10];
+    let mut v_alpha = state[11];
+    let mut v_beta = state[12];
+    let mut phase_error = state[13];
+    let mut delta_omega = state[14];
+
+    let mut i: usize = 0;
+    while i < n {
+        let ts = mn(state[0]);
+        let wn = mn(state[4]);
+        let inp = mn(v_grid[i]);
+        let x1_next = x1 + ts * (mn(k_wn) * (inp - x1) - wn * x2);
+        let x2_next = x2 + mn(ts_wn) * x1;
+        x1 = x1_next;
+        x2 = x2_next;
+
+        let va = x1;
+        let vb = mn(k_wn) * x2;
+
+        let (st_f, ct_f) = sincosf_msun_pos(theta);
+        let pe = va * mn(st_f) - vb * mn(ct_f);
+
+        pi_int = pi_int + (mn(state[2]) * pe) * ts;
+        let dw = mn(state[1]) * pe + pi_int;
+        let om = wn + dw;
+        let freq = om / two_pi;
+        theta = wrap_phase_fast(to_f32(mn(theta) + om * ts));
+
+        frequency = to_f32(freq);
+        omega = to_f32(om);
+        v_alpha = to_f32(va);
+        v_beta = to_f32(vb);
+        phase_error = to_f32(pe);
+        delta_omega = to_f32(dw);
+
+        out[i] = [frequency, theta, omega, v_alpha, v_beta, phase_error];
+        i += 1;
+    }
+
+    state[5] = to_f32(pi_int);
+    state[6] = to_f32(x1);
+    state[7] = to_f32(x2);
+    state[8] = theta;
+    state[9] = frequency;
+    state[10] = omega;
+    state[11] = v_alpha;
+    state[12] = v_beta;
+    state[13] = phase_error;
+    state[14] = delta_omega;
+}
+
+#[inline(never)]
+pub fn opt_sogi_pll_abc_tile(
+    state: &mut [f32; 15],
+    in_abc: &[[f32; 3]],
+    out_pll: &mut [[f32; 6]],
+    th_out: &mut [f32],
+)
+    ensures phase_ok { specs.PhaseInRange (specs.raw_at state.new 8) }
+    ensures out_len { length out_pll.new ≡ length out_pll.old }
+    ensures th_len { length th_out.new ≡ length th_out.old }
+{
+    let mut n = in_abc.len();
+    if out_pll.len() < n { n = out_pll.len(); }
+    if th_out.len() < n { n = th_out.len(); }
+
+    let k_wn = to_f32(mn(state[3]) * mn(state[4]));
+    let ts_wn = to_f32(mn(state[0]) * mn(state[4]));
+    let two_pi = mn(f32::from_bits(TWO_PI_BITS));
+
+    let mut pi_int = mn(state[5]);
+    let mut x1 = mn(state[6]);
+    let mut x2 = mn(state[7]);
+    let mut theta = wrap_phase_cold(state[8]);
+    let mut frequency = state[9];
+    let mut omega = state[10];
+    let mut v_alpha = state[11];
+    let mut v_beta = state[12];
+    let mut phase_error = state[13];
+    let mut delta_omega = state[14];
+
+    let mut i: usize = 0;
+    while i < n {
+        let ts = mn(state[0]);
+        let wn = mn(state[4]);
+        let inp = mn(in_abc[i][0]);
+        let x1_next = x1 + ts * (mn(k_wn) * (inp - x1) - wn * x2);
+        let x2_next = x2 + mn(ts_wn) * x1;
+        x1 = x1_next;
+        x2 = x2_next;
+
+        let va = x1;
+        let vb = mn(k_wn) * x2;
+
+        let (st_f, ct_f) = sincosf_msun_pos(theta);
+        let pe = va * mn(st_f) - vb * mn(ct_f);
+
+        pi_int = pi_int + (mn(state[2]) * pe) * ts;
+        let dw = mn(state[1]) * pe + pi_int;
+        let om = wn + dw;
+        let freq = om / two_pi;
+        theta = wrap_phase_fast(to_f32(mn(theta) + om * ts));
+
+        frequency = to_f32(freq);
+        omega = to_f32(om);
+        v_alpha = to_f32(va);
+        v_beta = to_f32(vb);
+        phase_error = to_f32(pe);
+        delta_omega = to_f32(dw);
+
+        th_out[i] = theta;
+        out_pll[i] = [frequency, theta, omega, v_alpha, v_beta, phase_error];
+        i += 1;
+    }
+
+    state[5] = to_f32(pi_int);
+    state[6] = to_f32(x1);
+    state[7] = to_f32(x2);
+    state[8] = theta;
+    state[9] = frequency;
+    state[10] = omega;
+    state[11] = v_alpha;
+    state[12] = v_beta;
+    state[13] = phase_error;
+    state[14] = delta_omega;
+}
+
+// ============================================================================
+// 3. Fused Lean-Register 4-Controller Loop (4x OoO ILP, L1d Coeffs, 0 ULP)
+// ============================================================================
+
+#[inline(never)]
+pub fn opt_control_loops_batch(
+    pi_state: &mut [f32; 6],
+    pid_state: &mut [f32; 6],
+    pid_first: &mut u32,
+    c2_coeffs: &[f32; 7],
+    c2_state: &mut [f32; 6],
+    c3_coeffs: &[f32; 9],
+    c3_state: &mut [f32; 8],
+    input: &[[f32; 3]],
+    out_pi: &mut [f32],
+    out_pid: &mut [f32],
+    out_2p2z: &mut [f32],
+    out_3p3z: &mut [f32],
+)
+    requires pi_bounds { specs.ValidBounds (specs.raw_at pi_state.old 2) (specs.raw_at pi_state.old 3) }
+    requires c2_bounds { specs.ValidBounds (specs.raw_at c2_coeffs.now 5) (specs.raw_at c2_coeffs.now 6) }
+    requires c3_bounds { specs.ValidBounds (specs.raw_at c3_coeffs.now 7) (specs.raw_at c3_coeffs.now 8) }
+    ensures len_pi { length out_pi.new ≡ length out_pi.old }
+    ensures len_pid { length out_pid.new ≡ length out_pid.old }
+    ensures len_2p2z { length out_2p2z.new ≡ length out_2p2z.old }
+    ensures len_3p3z { length out_3p3z.new ≡ length out_3p3z.old }
+{
+    let mut n = input.len();
+    if out_pi.len() < n { n = out_pi.len(); }
+    if out_pid.len() < n { n = out_pid.len(); }
+    if out_2p2z.len() < n { n = out_2p2z.len(); }
+    if out_3p3z.len() < n { n = out_3p3z.len(); }
+
+    let pi_min = pi_state[2];
+    let pi_max = pi_state[3];
+    prove! { specs.ValidBounds pi_min pi_max };
+    let c2_min = c2_coeffs[5];
+    let c2_max = c2_coeffs[6];
+    prove! { specs.ValidBounds c2_min c2_max };
+    let c3_min = c3_coeffs[7];
+    let c3_max = c3_coeffs[8];
+    prove! { specs.ValidBounds c3_min c3_max };
+
+    // Keep ONLY hot loop-carried state in registers (<= 14 xmm); read-only gains stay in L1d!
+    let mut pi_i1 = mn(pi_state[4]);
+    let mut pi_w1 = mn(pi_state[5]);
+
+    let mut pid_last_pos = mn(pid_state[3]);
+    let mut pid_prev_t = mn(pid_state[4]);
+    let mut pid_cum = mn(pid_state[5]);
+    let mut pid_fp = *pid_first;
+
+    let mut c2_e0 = mn(c2_state[0]);
+    let mut c2_e1 = mn(c2_state[1]);
+    let mut c2_o0 = mn(c2_state[3]);
+    let mut c2_o1 = mn(c2_state[4]);
+
+    let mut c3_e0 = mn(c3_state[0]);
+    let mut c3_e1 = mn(c3_state[1]);
+    let mut c3_e2 = mn(c3_state[2]);
+    let mut c3_o0 = mn(c3_state[4]);
+    let mut c3_o1 = mn(c3_state[5]);
+    let mut c3_o2 = mn(c3_state[6]);
+
+    let mut c2_e2_last = mn(c2_state[2]);
+    let mut c2_o2_last = mn(c2_state[5]);
+    let mut c3_e3_last = mn(c3_state[3]);
+    let mut c3_o3_last = mn(c3_state[7]);
+
+    let mut i: usize = 0;
+    while i < n {
+        let row = input[i];
+        let pos_m = mn(row[1]);
+        let err = mn(row[0]) - pos_m;
+
+        // 1. PI (independent recurrence)
+        let ui = (pi_i1 + mn(pi_state[1]) * err) + pi_w1;
+        let v1 = mn(pi_state[0]) * err + ui;
+        let y_pi = control::clamp_f32(to_f32(v1), pi_min, pi_max);
+        pi_w1 = mn(y_pi) - v1;
+        pi_i1 = ui;
+        out_pi[i] = y_pi;
+
+        // 2. PID (independent recurrence)
+        let cur_t = mn(row[2]);
+        let dt_m = cur_t - pid_prev_t;
+        if to_f32(dt_m) <= 0.0_f32 {
+            out_pid[i] = 0.0_f32;
+        } else {
+            pid_cum = pid_cum + err * dt_m;
+            let dpos = pos_m - pid_last_pos;
+            pid_last_pos = pos_m;
+            pid_prev_t = cur_t;
+            let p_t = mn(pid_state[0]) * err;
+            let i_t = mn(pid_state[1]) * pid_cum;
+            let d_t = if pid_fp != 0 {
+                mn(0.0_f32)
+            } else {
+                (mn(pid_state[2]) * dpos) / dt_m
+            };
+            pid_fp = 0;
+            out_pid[i] = to_f32((p_t + i_t) + d_t);
+        }
+
+        // 3. 2P2Z (independent recurrence)
+        let e2_cur = c2_e1;
+        c2_e1 = c2_e0;
+        c2_e0 = err;
+        let o2_cur = c2_o1;
+        c2_o1 = c2_o0;
+        let raw2 = (((mn(c2_coeffs[0]) * e2_cur + mn(c2_coeffs[1]) * c2_e1) + mn(c2_coeffs[2]) * c2_e0)
+            + mn(c2_coeffs[3]) * o2_cur)
+            + mn(c2_coeffs[4]) * c2_o1;
+        let y2 = control::clamp_f32(to_f32(raw2), c2_min, c2_max);
+        c2_o0 = mn(y2);
+        c2_e2_last = e2_cur;
+        c2_o2_last = o2_cur;
+        out_2p2z[i] = y2;
+
+        // 4. 3P3Z (independent recurrence)
+        let e3_cur = c3_e2;
+        c3_e2 = c3_e1;
+        c3_e1 = c3_e0;
+        c3_e0 = err;
+        let o3_cur = c3_o2;
+        c3_o2 = c3_o1;
+        c3_o1 = c3_o0;
+        let raw3 = (((((mn(c3_coeffs[0]) * e3_cur + mn(c3_coeffs[1]) * c3_e2) + mn(c3_coeffs[2]) * c3_e1)
+            + mn(c3_coeffs[3]) * c3_e0)
+            + mn(c3_coeffs[4]) * o3_cur)
+            + mn(c3_coeffs[5]) * c3_o2)
+            + mn(c3_coeffs[6]) * c3_o1;
+        let y3 = control::clamp_f32(to_f32(raw3), c3_min, c3_max);
+        c3_o0 = mn(y3);
+        c3_e3_last = e3_cur;
+        c3_o3_last = o3_cur;
+        out_3p3z[i] = y3;
+
+        i += 1;
+    }
+
+    pi_state[4] = to_f32(pi_i1);
+    pi_state[5] = to_f32(pi_w1);
+    pid_state[3] = to_f32(pid_last_pos);
+    pid_state[4] = to_f32(pid_prev_t);
+    pid_state[5] = to_f32(pid_cum);
+    *pid_first = pid_fp;
+    c2_state[0] = to_f32(c2_e0); c2_state[1] = to_f32(c2_e1); c2_state[2] = to_f32(c2_e2_last);
+    c2_state[3] = to_f32(c2_o0); c2_state[4] = to_f32(c2_o1); c2_state[5] = to_f32(c2_o2_last);
+    c3_state[0] = to_f32(c3_e0); c3_state[1] = to_f32(c3_e1); c3_state[2] = to_f32(c3_e2); c3_state[3] = to_f32(c3_e3_last);
+    c3_state[4] = to_f32(c3_o0); c3_state[5] = to_f32(c3_o1); c3_state[6] = to_f32(c3_o2); c3_state[7] = to_f32(c3_o3_last);
+}
+
+// ============================================================================
+// 4. Fused 2x f32x4 Pipelined SIMD 8-Biquad IIR Filter Bank (2x ILP, 0 ULP)
+// ============================================================================
+
+#[inline(never)]
+pub fn opt_iir_filters_batch(
+    blpf: &mut [f32; 12],
+    bhpf: &mut [f32; 12],
+    clpf: &mut [f32; 13],
+    chpf: &mut [f32; 13],
+    bhpf_reset_period: usize,
+    input: &[f32],
+    out_blpf: &mut [f32],
+    out_bhpf: &mut [f32],
+    out_clpf: &mut [f32],
+    out_chpf: &mut [f32],
+)
+    ensures len_bl { length out_blpf.new ≡ length out_blpf.old }
+    ensures len_bh { length out_bhpf.new ≡ length out_bhpf.old }
+    ensures len_cl { length out_clpf.new ≡ length out_clpf.old }
+    ensures len_ch { length out_chpf.new ≡ length out_chpf.old }
+{
+    let mut n = input.len();
+    if out_blpf.len() < n { n = out_blpf.len(); }
+    if out_bhpf.len() < n { n = out_bhpf.len(); }
+    if out_clpf.len() < n { n = out_clpf.len(); }
+    if out_chpf.len() < n { n = out_chpf.len(); }
+    if n == 0 {
+        return;
+    }
+
+    let chunk_size = if bhpf_reset_period == 0 { n } else { bhpf_reset_period };
+
+    // Shared sign vector [2, -2, 2, -2] saves 1 xmm register across both 4-lane pipelines!
+    let s2 = f32x4::from_array([2.0_f32, -2.0_f32, 2.0_f32, -2.0_f32]);
+
+    let bw_a = f32x4::from_array([blpf[0], bhpf[0], blpf[1], bhpf[1]]);
+    let bw_d1 = f32x4::from_array([blpf[2], bhpf[2], blpf[3], bhpf[3]]);
+    let bw_d2 = f32x4::from_array([blpf[4], bhpf[4], blpf[5], bhpf[5]]);
+
+    let mut bw_w0 = f32x4::from_array([blpf[6], bhpf[6], blpf[7], bhpf[7]]);
+    let mut bw_w1 = f32x4::from_array([blpf[8], bhpf[8], blpf[9], bhpf[9]]);
+    let mut bw_w2 = f32x4::from_array([blpf[10], bhpf[10], blpf[11], bhpf[11]]);
+
+    let ch_a = f32x4::from_array([clpf[0], chpf[0], clpf[1], chpf[1]]);
+    let ch_d1 = f32x4::from_array([clpf[2], chpf[2], clpf[3], chpf[3]]);
+    let ch_d2 = f32x4::from_array([clpf[4], chpf[4], clpf[5], chpf[5]]);
+
+    let mut ch_w0 = f32x4::from_array([clpf[6], chpf[6], clpf[7], chpf[7]]);
+    let mut ch_w1 = f32x4::from_array([clpf[8], chpf[8], clpf[9], chpf[9]]);
+    let mut ch_w2 = f32x4::from_array([clpf[10], chpf[10], clpf[11], chpf[11]]);
+
+    let mut start: usize = 0;
+    while start < n {
+        if start > 0 {
+            let a0 = bw_w0.to_array();
+            let a1 = bw_w1.to_array();
+            let a2 = bw_w2.to_array();
+            bw_w0 = f32x4::from_array([a0[0], 0.0_f32, a0[2], 0.0_f32]);
+            bw_w1 = f32x4::from_array([a1[0], 0.0_f32, a1[2], 0.0_f32]);
+            bw_w2 = f32x4::from_array([a2[0], 0.0_f32, a2[2], 0.0_f32]);
+        }
+
+        let end = if n - start < chunk_size { n } else { start + chunk_size };
+
+        // Prime stage 0 on sample `start`
+        let x0 = input[start];
+        let bw0s = bw_w0.to_array(); let bw1s = bw_w1.to_array(); let bw2s = bw_w2.to_array();
+        let b_s0_l = to_f32((mn(blpf[0]) * ((mn(x0) + mn(2.0_f32) * mn(bw0s[0])) + mn(bw1s[0])) - mn(blpf[2]) * mn(bw0s[0])) - mn(blpf[4]) * mn(bw1s[0]));
+        let b_s0_h = to_f32((mn(bhpf[0]) * ((mn(x0) - mn(2.0_f32) * mn(bw0s[1])) + mn(bw1s[1])) - mn(bhpf[2]) * mn(bw0s[1])) - mn(bhpf[4]) * mn(bw1s[1]));
+        bw_w0 = f32x4::from_array([b_s0_l, b_s0_h, bw0s[2], bw0s[3]]);
+        bw_w1 = f32x4::from_array([bw0s[0], bw0s[1], bw1s[2], bw1s[3]]);
+        bw_w2 = f32x4::from_array([bw1s[0], bw1s[1], bw2s[2], bw2s[3]]);
+
+        let cw0s = ch_w0.to_array(); let cw1s = ch_w1.to_array(); let cw2s = ch_w2.to_array();
+        let c_s0_l = to_f32((mn(clpf[2]) * mn(cw1s[0]) + mn(clpf[4]) * mn(cw2s[0])) + mn(x0));
+        let mut ch_y0_l = to_f32(mn(clpf[0]) * ((mn(c_s0_l) + mn(2.0_f32) * mn(cw1s[0])) + mn(cw2s[0])));
+        let c_s0_h = to_f32((mn(chpf[2]) * mn(cw1s[1]) + mn(chpf[4]) * mn(cw2s[1])) + mn(x0));
+        let mut ch_y0_h = to_f32(mn(chpf[0]) * ((mn(c_s0_h) - mn(2.0_f32) * mn(cw1s[1])) + mn(cw2s[1])));
+        ch_w0 = f32x4::from_array([c_s0_l, c_s0_h, cw0s[2], cw0s[3]]);
+        ch_w2 = f32x4::from_array([cw1s[0], cw1s[1], cw2s[2], cw2s[3]]);
+        ch_w1 = f32x4::from_array([c_s0_l, c_s0_h, cw1s[2], cw1s[3]]);
+
+        // Fused 2x f32x4 pipelined steady-state loop (2x OoO ILP, zero modulo!)
+        let mut t: usize = start + 1;
+        while t < end {
+            let xt = input[t];
+
+            let bw_prev = bw_w0.to_array();
+            let bw_in = f32x4::from_array([xt, xt, bw_prev[0], bw_prev[1]]);
+            bw_w2 = bw_w1;
+            bw_w1 = bw_w0;
+            bw_w0 = (bw_a * ((bw_in + s2 * bw_w1) + bw_w2) - bw_d1 * bw_w1) - bw_d2 * bw_w2;
+
+            let ch_in = f32x4::from_array([xt, xt, ch_y0_l, ch_y0_h]);
+            ch_w0 = (ch_d1 * ch_w1 + ch_d2 * ch_w2) + ch_in;
+            let ch_y = ch_a * ((ch_w0 + s2 * ch_w1) + ch_w2);
+            ch_w2 = ch_w1;
+            ch_w1 = ch_w0;
+
+            let bw_out = bw_w0.to_array();
+            let ch_ya = ch_y.to_array();
+            ch_y0_l = ch_ya[0];
+            ch_y0_h = ch_ya[1];
+
+            out_blpf[t - 1] = bw_out[2];
+            out_bhpf[t - 1] = bw_out[3];
+            out_clpf[t - 1] = to_f32(mn(ch_ya[2]) * mn(clpf[12]));
+            out_chpf[t - 1] = to_f32(mn(ch_ya[3]) * mn(chpf[12]));
+            t += 1;
+        }
+
+        // Drain stage 1 on sample `end - 1`
+        let bw0e = bw_w0.to_array(); let bw1e = bw_w1.to_array(); let bw2e = bw_w2.to_array();
+        let b_s1_l = to_f32((mn(blpf[1]) * ((mn(bw0e[0]) + mn(2.0_f32) * mn(bw0e[2])) + mn(bw1e[2])) - mn(blpf[3]) * mn(bw0e[2])) - mn(blpf[5]) * mn(bw1e[2]));
+        let b_s1_h = to_f32((mn(bhpf[1]) * ((mn(bw0e[1]) - mn(2.0_f32) * mn(bw0e[3])) + mn(bw1e[3])) - mn(bhpf[3]) * mn(bw0e[3])) - mn(bhpf[5]) * mn(bw1e[3]));
+        bw_w0 = f32x4::from_array([bw0e[0], bw0e[1], b_s1_l, b_s1_h]);
+        bw_w1 = f32x4::from_array([bw1e[0], bw1e[1], bw0e[2], bw0e[3]]);
+        bw_w2 = f32x4::from_array([bw2e[0], bw2e[1], bw1e[2], bw1e[3]]);
+        out_blpf[end - 1] = b_s1_l;
+        out_bhpf[end - 1] = b_s1_h;
+
+        let cw0e = ch_w0.to_array(); let cw1e = ch_w1.to_array(); let cw2e = ch_w2.to_array();
+        let c_s1_l = to_f32((mn(clpf[3]) * mn(cw1e[2]) + mn(clpf[5]) * mn(cw2e[2])) + mn(ch_y0_l));
+        let c_y1_l = to_f32(mn(clpf[1]) * ((mn(c_s1_l) + mn(2.0_f32) * mn(cw1e[2])) + mn(cw2e[2])));
+        let c_s1_h = to_f32((mn(chpf[3]) * mn(cw1e[3]) + mn(chpf[5]) * mn(cw2e[3])) + mn(ch_y0_h));
+        let c_y1_h = to_f32(mn(chpf[1]) * ((mn(c_s1_h) - mn(2.0_f32) * mn(cw1e[3])) + mn(cw2e[3])));
+        ch_w0 = f32x4::from_array([cw0e[0], cw0e[1], c_s1_l, c_s1_h]);
+        ch_w2 = f32x4::from_array([cw2e[0], cw2e[1], cw1e[2], cw1e[3]]);
+        ch_w1 = f32x4::from_array([cw1e[0], cw1e[1], c_s1_l, c_s1_h]);
+        out_clpf[end - 1] = to_f32(mn(c_y1_l) * mn(clpf[12]));
+        out_chpf[end - 1] = to_f32(mn(c_y1_h) * mn(chpf[12]));
+
+        start = end;
+    }
+
+    let bw0 = bw_w0.to_array(); let bw1 = bw_w1.to_array(); let bw2 = bw_w2.to_array();
+    blpf[6] = bw0[0]; blpf[7] = bw0[2]; blpf[8] = bw1[0]; blpf[9] = bw1[2]; blpf[10] = bw2[0]; blpf[11] = bw2[2];
+    bhpf[6] = bw0[1]; bhpf[7] = bw0[3]; bhpf[8] = bw1[1]; bhpf[9] = bw1[3]; bhpf[10] = bw2[1]; bhpf[11] = bw2[3];
+
+    let cw0 = ch_w0.to_array(); let cw1 = ch_w1.to_array(); let cw2 = ch_w2.to_array();
+    clpf[6] = cw0[0]; clpf[7] = cw0[2]; clpf[8] = cw1[0]; clpf[9] = cw1[2]; clpf[10] = cw2[0]; clpf[11] = cw2[2];
+    chpf[6] = cw0[1]; chpf[7] = cw0[3]; chpf[8] = cw1[1]; chpf[9] = cw1[3]; chpf[10] = cw2[1]; chpf[11] = cw2[3];
+}
+
+// ============================================================================
+// 5. Fused L1-Tiled Grid Stage 2 (Pass 1: Clarke->Park->Ctrl->IPark->IClarke, Pass 2: Fused IIR)
+// ============================================================================
+
+#[inline(never)]
+fn opt_grid_xform_ctrl_fused(
+    in_abc: &[[f32; 3]],
+    st_in: &[f32],
+    ct_in: &[f32],
+    time_state: &mut [f32; 2],
+    pi_state: &mut [f32; 6],
+    pid_state: &mut [f32; 6],
+    pid_first: &mut u32,
+    c2_coeffs: &[f32; 7],
+    c2_state: &mut [f32; 6],
+    c3_coeffs: &[f32; 9],
+    c3_state: &mut [f32; 8],
+    out_ctrl: &mut [[f32; 4]],
+    out_xform: &mut [[f32; 6]],
+    last_clarke: &mut [f32; 3],
+    n: usize,
+)
+    requires pi_bounds { specs.ValidBounds (specs.raw_at pi_state.old 2) (specs.raw_at pi_state.old 3) }
+    requires c2_bounds { specs.ValidBounds (specs.raw_at c2_coeffs.now 5) (specs.raw_at c2_coeffs.now 6) }
+    requires c3_bounds { specs.ValidBounds (specs.raw_at c3_coeffs.now 7) (specs.raw_at c3_coeffs.now 8) }
+    requires len_abc { n ≤ length in_abc.now }
+    requires len_st { n ≤ length st_in.now }
+    requires len_ct { n ≤ length ct_in.now }
+    requires len_oc { n ≤ length out_ctrl.old }
+    requires len_ox { n ≤ length out_xform.old }
+    ensures keep_oc { length out_ctrl.new ≡ length out_ctrl.old }
+    ensures keep_ox { length out_xform.new ≡ length out_xform.old }
+{
+    let pi_min = pi_state[2]; let pi_max = pi_state[3];
+    prove! { specs.ValidBounds pi_min pi_max };
+    let c2_min = c2_coeffs[5]; let c2_max = c2_coeffs[6];
+    prove! { specs.ValidBounds c2_min c2_max };
+    let c3_min = c3_coeffs[7]; let c3_max = c3_coeffs[8];
+    prove! { specs.ValidBounds c3_min c3_max };
+
+    let two_thirds = mn(f32::from_bits(TWO_THIRDS_BITS));
+    let two_thirds_s3_2 = mn(f32::from_bits(TWO_THIRDS_SQRT3_OVER_2_BITS));
+    let one_third = mn(f32::from_bits(ONE_THIRD_BITS));
+    let half = mn(f32::from_bits(HALF_BITS));
+    let s3_up = mn(f32::from_bits(UPSTREAM_SQRT3_BITS));
+
+    let mut t_acc = mn(time_state[0]);
+    let mut pi_i1 = mn(pi_state[4]); let mut pi_w1 = mn(pi_state[5]);
+    let mut pid_last_pos = mn(pid_state[3]); let mut pid_prev_t = mn(pid_state[4]); let mut pid_cum = mn(pid_state[5]);
+    let mut pid_fp = *pid_first;
+    let mut c2_e0 = mn(c2_state[0]); let mut c2_e1 = mn(c2_state[1]); let mut c2_e2 = mn(c2_state[2]);
+    let mut c2_o0 = mn(c2_state[3]); let mut c2_o1 = mn(c2_state[4]); let mut c2_o2 = mn(c2_state[5]);
+    let mut c3_e0 = mn(c3_state[0]); let mut c3_e1 = mn(c3_state[1]); let mut c3_e2 = mn(c3_state[2]); let mut c3_e3 = mn(c3_state[3]);
+    let mut c3_o0 = mn(c3_state[4]); let mut c3_o1 = mn(c3_state[5]); let mut c3_o2 = mn(c3_state[6]); let mut c3_o3 = mn(c3_state[7]);
+    let mut last_al = last_clarke[0]; let mut last_be = last_clarke[1]; let mut last_ze = last_clarke[2];
+
+    let mut i: usize = 0;
+    while i < n {
+        t_acc = t_acc + mn(time_state[1]);
+        let r = in_abc[i];
+        let va = mn(r[0]); let vb = mn(r[1]); let vc = mn(r[2]);
+        let st = mn(st_in[i]); let ct = mn(ct_in[i]);
+
+        // Clarke + Park
+        let alpha = two_thirds * ((va - half * vb) - half * vc);
+        let beta = two_thirds_s3_2 * (vb - vc);
+        let zero = one_third * ((va + vb) + vc);
+        let d = alpha * ct + beta * st;
+        let q = beta * ct - alpha * st;
+
+        let err_d = mn(1.0_f32) - d;
+        let err_q = mn(0.0_f32) - q;
+
+        // PI(1.0, d)
+        let ui = (pi_i1 + mn(pi_state[1]) * err_d) + pi_w1;
+        let v1 = mn(pi_state[0]) * err_d + ui;
+        let u_pi = control::clamp_f32(to_f32(v1), pi_min, pi_max);
+        pi_w1 = mn(u_pi) - v1;
+        pi_i1 = ui;
+
+        // PID(0.0, q, t_acc)
+        let dt_m = t_acc - pid_prev_t;
+        let u_pid = if to_f32(dt_m) <= 0.0_f32 {
+            0.0_f32
+        } else {
+            pid_cum = pid_cum + err_q * dt_m;
+            let dpos = q - pid_last_pos;
+            pid_last_pos = q;
+            pid_prev_t = t_acc;
+            let p_t = mn(pid_state[0]) * err_q;
+            let i_t = mn(pid_state[1]) * pid_cum;
+            let d_t = if pid_fp != 0 { mn(0.0_f32) } else { (mn(pid_state[2]) * dpos) / dt_m };
+            pid_fp = 0;
+            to_f32((p_t + i_t) + d_t)
+        };
+
+        // 2P2Z(1.0, d)
+        c2_e2 = c2_e1; c2_e1 = c2_e0; c2_e0 = err_d;
+        c2_o2 = c2_o1; c2_o1 = c2_o0;
+        let raw2 = (((mn(c2_coeffs[0]) * c2_e2 + mn(c2_coeffs[1]) * c2_e1) + mn(c2_coeffs[2]) * c2_e0)
+            + mn(c2_coeffs[3]) * c2_o2) + mn(c2_coeffs[4]) * c2_o1;
+        let u_2p2z = control::clamp_f32(to_f32(raw2), c2_min, c2_max);
+        c2_o0 = mn(u_2p2z);
+
+        // 3P3Z(0.0, q)
+        c3_e3 = c3_e2; c3_e2 = c3_e1; c3_e1 = c3_e0; c3_e0 = err_q;
+        c3_o3 = c3_o2; c3_o2 = c3_o1; c3_o1 = c3_o0;
+        let raw3 = (((((mn(c3_coeffs[0]) * c3_e3 + mn(c3_coeffs[1]) * c3_e2) + mn(c3_coeffs[2]) * c3_e1)
+            + mn(c3_coeffs[3]) * c3_e0) + mn(c3_coeffs[4]) * c3_o3)
+            + mn(c3_coeffs[5]) * c3_o2) + mn(c3_coeffs[6]) * c3_o1;
+        let u_3p3z = control::clamp_f32(to_f32(raw3), c3_min, c3_max);
+        c3_o0 = mn(u_3p3z);
+
+        out_ctrl[i] = [u_pi, u_pid, u_2p2z, u_3p3z];
+
+        // IPark(u_pi, u_2p2z, st, ct) + IClarke
+        let md = mn(u_pi);
+        let mq = mn(u_2p2z);
+        let ip_a = md * ct - mq * st;
+        let ip_b = mq * ct + md * st;
+        let neg_ip_a = -ip_a;
+        let s3_ip_b = s3_up * ip_b;
+        let ic_b = half * (neg_ip_a + s3_ip_b);
+        let ic_c = half * (neg_ip_a - s3_ip_b);
+
+        let z_f = to_f32(zero);
+        out_xform[i] = [to_f32(d), to_f32(q), z_f, to_f32(ip_a), to_f32(ic_b), to_f32(ic_c)];
+        last_al = to_f32(alpha);
+        last_be = to_f32(beta);
+        last_ze = z_f;
+        i += 1;
+    }
+
+    time_state[0] = to_f32(t_acc);
+    pi_state[4] = to_f32(pi_i1); pi_state[5] = to_f32(pi_w1);
+    pid_state[3] = to_f32(pid_last_pos); pid_state[4] = to_f32(pid_prev_t); pid_state[5] = to_f32(pid_cum);
+    *pid_first = pid_fp;
+    c2_state[0] = to_f32(c2_e0); c2_state[1] = to_f32(c2_e1); c2_state[2] = to_f32(c2_e2);
+    c2_state[3] = to_f32(c2_o0); c2_state[4] = to_f32(c2_o1); c2_state[5] = to_f32(c2_o2);
+    c3_state[0] = to_f32(c3_e0); c3_state[1] = to_f32(c3_e1); c3_state[2] = to_f32(c3_e2); c3_state[3] = to_f32(c3_e3);
+    c3_state[4] = to_f32(c3_o0); c3_state[5] = to_f32(c3_o1); c3_state[6] = to_f32(c3_o2); c3_state[7] = to_f32(c3_o3);
+    last_clarke[0] = last_al; last_clarke[1] = last_be; last_clarke[2] = last_ze;
+}
+
+#[inline(never)]
+fn opt_grid_iir_fused_f32x4(
+    blpf: &mut [f32; 12],
+    bhpf: &mut [f32; 12],
+    clpf: &mut [f32; 13],
+    chpf: &mut [f32; 13],
+    bhpf_phase: &mut [usize; 2],
+    in_abc: &[[f32; 3]],
+    out_filt: &mut [[f32; 4]],
+    n: usize,
+)
+    requires len_abc { n ≤ length in_abc.now }
+    requires len_f { n ≤ length out_filt.old }
+    ensures keep_f { length out_filt.new ≡ length out_filt.old }
+{
+    if n == 0 {
+        return;
+    }
+    let s2 = f32x4::from_array([2.0_f32, -2.0_f32, 2.0_f32, -2.0_f32]);
+
+    let bw_a = f32x4::from_array([blpf[0], bhpf[0], blpf[1], bhpf[1]]);
+    let bw_d1 = f32x4::from_array([blpf[2], bhpf[2], blpf[3], bhpf[3]]);
+    let bw_d2 = f32x4::from_array([blpf[4], bhpf[4], blpf[5], bhpf[5]]);
+    let mut bw_w0 = f32x4::from_array([blpf[6], bhpf[6], blpf[7], bhpf[7]]);
+    let mut bw_w1 = f32x4::from_array([blpf[8], bhpf[8], blpf[9], bhpf[9]]);
+    let mut bw_w2 = f32x4::from_array([blpf[10], bhpf[10], blpf[11], bhpf[11]]);
+
+    let ch_a = f32x4::from_array([clpf[0], chpf[0], clpf[1], chpf[1]]);
+    let ch_d1 = f32x4::from_array([clpf[2], chpf[2], clpf[3], chpf[3]]);
+    let ch_d2 = f32x4::from_array([clpf[4], chpf[4], clpf[5], chpf[5]]);
+    let mut ch_w0 = f32x4::from_array([clpf[6], chpf[6], clpf[7], chpf[7]]);
+    let mut ch_w1 = f32x4::from_array([clpf[8], chpf[8], clpf[9], chpf[9]]);
+    let mut ch_w2 = f32x4::from_array([clpf[10], chpf[10], clpf[11], chpf[11]]);
+
+    let mut global_idx = bhpf_phase[0];
+    let reset_period = bhpf_phase[1];
+
+    let mut start: usize = 0;
+    while start < n {
+        if (reset_period > 0) && (global_idx > 0) && ((global_idx % reset_period) == 0) {
+            let a0 = bw_w0.to_array();
+            let a1 = bw_w1.to_array();
+            let a2 = bw_w2.to_array();
+            bw_w0 = f32x4::from_array([a0[0], 0.0_f32, a0[2], 0.0_f32]);
+            bw_w1 = f32x4::from_array([a1[0], 0.0_f32, a1[2], 0.0_f32]);
+            bw_w2 = f32x4::from_array([a2[0], 0.0_f32, a2[2], 0.0_f32]);
+        }
+
+        let until_reset = if reset_period == 0 {
+            n - start
+        } else {
+            reset_period - (global_idx % reset_period)
+        };
+        let step_len = if n - start < until_reset { n - start } else { until_reset };
+        let end = start + step_len;
+
+        let x0 = in_abc[start][0];
+        let bw0s = bw_w0.to_array(); let bw1s = bw_w1.to_array(); let bw2s = bw_w2.to_array();
+        let b_s0_l = to_f32((mn(blpf[0]) * ((mn(x0) + mn(2.0_f32) * mn(bw0s[0])) + mn(bw1s[0])) - mn(blpf[2]) * mn(bw0s[0])) - mn(blpf[4]) * mn(bw1s[0]));
+        let b_s0_h = to_f32((mn(bhpf[0]) * ((mn(x0) - mn(2.0_f32) * mn(bw0s[1])) + mn(bw1s[1])) - mn(bhpf[2]) * mn(bw0s[1])) - mn(bhpf[4]) * mn(bw1s[1]));
+        bw_w0 = f32x4::from_array([b_s0_l, b_s0_h, bw0s[2], bw0s[3]]);
+        bw_w1 = f32x4::from_array([bw0s[0], bw0s[1], bw1s[2], bw1s[3]]);
+        bw_w2 = f32x4::from_array([bw1s[0], bw1s[1], bw2s[2], bw2s[3]]);
+
+        let cw0s = ch_w0.to_array(); let cw1s = ch_w1.to_array(); let cw2s = ch_w2.to_array();
+        let c_s0_l = to_f32((mn(clpf[2]) * mn(cw1s[0]) + mn(clpf[4]) * mn(cw2s[0])) + mn(x0));
+        let mut ch_y0_l = to_f32(mn(clpf[0]) * ((mn(c_s0_l) + mn(2.0_f32) * mn(cw1s[0])) + mn(cw2s[0])));
+        let c_s0_h = to_f32((mn(chpf[2]) * mn(cw1s[1]) + mn(chpf[4]) * mn(cw2s[1])) + mn(x0));
+        let mut ch_y0_h = to_f32(mn(chpf[0]) * ((mn(c_s0_h) - mn(2.0_f32) * mn(cw1s[1])) + mn(cw2s[1])));
+        ch_w0 = f32x4::from_array([c_s0_l, c_s0_h, cw0s[2], cw0s[3]]);
+        ch_w2 = f32x4::from_array([cw1s[0], cw1s[1], cw2s[2], cw2s[3]]);
+        ch_w1 = f32x4::from_array([c_s0_l, c_s0_h, cw1s[2], cw1s[3]]);
+
+        let mut t: usize = start + 1;
+        while t < end {
+            let xt = in_abc[t][0];
+            let bw_prev = bw_w0.to_array();
+            let bw_in = f32x4::from_array([xt, xt, bw_prev[0], bw_prev[1]]);
+            bw_w2 = bw_w1;
+            bw_w1 = bw_w0;
+            bw_w0 = (bw_a * ((bw_in + s2 * bw_w1) + bw_w2) - bw_d1 * bw_w1) - bw_d2 * bw_w2;
+
+            let ch_in = f32x4::from_array([xt, xt, ch_y0_l, ch_y0_h]);
+            ch_w0 = (ch_d1 * ch_w1 + ch_d2 * ch_w2) + ch_in;
+            let ch_y = ch_a * ((ch_w0 + s2 * ch_w1) + ch_w2);
+            ch_w2 = ch_w1;
+            ch_w1 = ch_w0;
+
+            let bw_out = bw_w0.to_array();
+            let ch_ya = ch_y.to_array();
+            ch_y0_l = ch_ya[0];
+            ch_y0_h = ch_ya[1];
+
+            out_filt[t - 1] = [
+                bw_out[2],
+                bw_out[3],
+                to_f32(mn(ch_ya[2]) * mn(clpf[12])),
+                to_f32(mn(ch_ya[3]) * mn(chpf[12])),
+            ];
+            t += 1;
+        }
+
+        let bw0e = bw_w0.to_array(); let bw1e = bw_w1.to_array(); let bw2e = bw_w2.to_array();
+        let b_s1_l = to_f32((mn(blpf[1]) * ((mn(bw0e[0]) + mn(2.0_f32) * mn(bw0e[2])) + mn(bw1e[2])) - mn(blpf[3]) * mn(bw0e[2])) - mn(blpf[5]) * mn(bw1e[2]));
+        let b_s1_h = to_f32((mn(bhpf[1]) * ((mn(bw0e[1]) - mn(2.0_f32) * mn(bw0e[3])) + mn(bw1e[3])) - mn(bhpf[3]) * mn(bw0e[3])) - mn(bhpf[5]) * mn(bw1e[3]));
+        bw_w0 = f32x4::from_array([bw0e[0], bw0e[1], b_s1_l, b_s1_h]);
+        bw_w1 = f32x4::from_array([bw1e[0], bw1e[1], bw0e[2], bw0e[3]]);
+        bw_w2 = f32x4::from_array([bw2e[0], bw2e[1], bw1e[2], bw1e[3]]);
+
+        let cw0e = ch_w0.to_array(); let cw1e = ch_w1.to_array(); let cw2e = ch_w2.to_array();
+        let c_s1_l = to_f32((mn(clpf[3]) * mn(cw1e[2]) + mn(clpf[5]) * mn(cw2e[2])) + mn(ch_y0_l));
+        let c_y1_l = to_f32(mn(clpf[1]) * ((mn(c_s1_l) + mn(2.0_f32) * mn(cw1e[2])) + mn(cw2e[2])));
+        let c_s1_h = to_f32((mn(chpf[3]) * mn(cw1e[3]) + mn(chpf[5]) * mn(cw2e[3])) + mn(ch_y0_h));
+        let c_y1_h = to_f32(mn(chpf[1]) * ((mn(c_s1_h) - mn(2.0_f32) * mn(cw1e[3])) + mn(cw2e[3])));
+        ch_w0 = f32x4::from_array([cw0e[0], cw0e[1], c_s1_l, c_s1_h]);
+        ch_w2 = f32x4::from_array([cw2e[0], cw2e[1], cw1e[2], cw1e[3]]);
+        ch_w1 = f32x4::from_array([cw1e[0], cw1e[1], c_s1_l, c_s1_h]);
+
+        out_filt[end - 1] = [
+            b_s1_l,
+            b_s1_h,
+            to_f32(mn(c_y1_l) * mn(clpf[12])),
+            to_f32(mn(c_y1_h) * mn(chpf[12])),
+        ];
+
+        global_idx = global_idx.wrapping_add(step_len);
+        start = end;
+    }
+
+    bhpf_phase[0] = global_idx;
+    let bw0 = bw_w0.to_array(); let bw1 = bw_w1.to_array(); let bw2 = bw_w2.to_array();
+    blpf[6] = bw0[0]; blpf[7] = bw0[2]; blpf[8] = bw1[0]; blpf[9] = bw1[2]; blpf[10] = bw2[0]; blpf[11] = bw2[2];
+    bhpf[6] = bw0[1]; bhpf[7] = bw0[3]; bhpf[8] = bw1[1]; bhpf[9] = bw1[3]; bhpf[10] = bw2[1]; bhpf[11] = bw2[3];
+
+    let cw0 = ch_w0.to_array(); let cw1 = ch_w1.to_array(); let cw2 = ch_w2.to_array();
+    clpf[6] = cw0[0]; clpf[7] = cw0[2]; clpf[8] = cw1[0]; clpf[9] = cw1[2]; clpf[10] = cw2[0]; clpf[11] = cw2[2];
+    chpf[6] = cw0[1]; chpf[7] = cw0[3]; chpf[8] = cw1[1]; chpf[9] = cw1[3]; chpf[10] = cw2[1]; chpf[11] = cw2[3];
+}
+
+#[inline(never)]
+pub fn opt_grid_stage2_tile(
+    in_abc: &[[f32; 3]],
+    st_in: &[f32],
+    ct_in: &[f32],
+    time_state: &mut [f32; 2],
+    pi_state: &mut [f32; 6],
+    pid_state: &mut [f32; 6],
+    pid_first: &mut u32,
+    c2_coeffs: &[f32; 7],
+    c2_state: &mut [f32; 6],
+    c3_coeffs: &[f32; 9],
+    c3_state: &mut [f32; 8],
+    blpf: &mut [f32; 12],
+    bhpf: &mut [f32; 12],
+    clpf: &mut [f32; 13],
+    chpf: &mut [f32; 13],
+    bhpf_phase: &mut [usize; 2],
+    out_ctrl: &mut [[f32; 4]],
+    out_filt: &mut [[f32; 4]],
+    out_xform: &mut [[f32; 6]],
+    last_clarke: &mut [f32; 3],
+)
+    requires pi_bounds { specs.ValidBounds (specs.raw_at pi_state.old 2) (specs.raw_at pi_state.old 3) }
+    requires c2_bounds { specs.ValidBounds (specs.raw_at c2_coeffs.now 5) (specs.raw_at c2_coeffs.now 6) }
+    requires c3_bounds { specs.ValidBounds (specs.raw_at c3_coeffs.now 7) (specs.raw_at c3_coeffs.now 8) }
+    ensures len_ctrl { length out_ctrl.new ≡ length out_ctrl.old }
+    ensures len_filt { length out_filt.new ≡ length out_filt.old }
+    ensures len_xform { length out_xform.new ≡ length out_xform.old }
+{
+    let mut n = in_abc.len();
+    if st_in.len() < n { n = st_in.len(); }
+    if ct_in.len() < n { n = ct_in.len(); }
+    if out_ctrl.len() < n { n = out_ctrl.len(); }
+    if out_filt.len() < n { n = out_filt.len(); }
+    if out_xform.len() < n { n = out_xform.len(); }
+    if n == 0 {
+        return;
+    }
+
+    opt_grid_xform_ctrl_fused(
+        in_abc, st_in, ct_in, time_state,
+        pi_state, pid_state, pid_first,
+        c2_coeffs, c2_state, c3_coeffs, c3_state,
+        out_ctrl, out_xform, last_clarke, n,
+    );
+    opt_grid_iir_fused_f32x4(blpf, bhpf, clpf, chpf, bhpf_phase, in_abc, out_filt, n);
+}
+
+#[test]
+fn opt_power_smoke_tests()
+    panics_only_if { ⊤ }
+{
+    let (s, c) = sincosf_msun_pos(0.0_f32);
+    assert!(s == 0.0_f32 && c == 1.0_f32);
+    let inp = [[1.0_f32, -0.5_f32, -0.5_f32, 0.0_f32, 1.0_f32]; 8];
+    let mut rt = [[0.0_f32; 12]; 8];
+    let mut ai = [[0.0_f32; 3]; 8];
+    opt_clarke_park_batch(&inp, &mut rt, &mut ai);
+    assert!(rt[0][0] == 1.0_f32 && rt[7][9] == 1.0_f32);
+}

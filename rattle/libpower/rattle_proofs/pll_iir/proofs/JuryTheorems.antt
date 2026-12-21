@@ -1,0 +1,167 @@
+-- 0-axiom Schur-Cohn / Jury Stability Theorems for 2nd-Order IIR Filters:
+--   1. `jury_project_safe`                : Projected (a1', a2') ALWAYS lies in InJurySafe.
+--   2. `jury_project_idempotent`          : Already-safe (a1, a2) is unchanged by projection.
+--   3. `jury_poly_at_one_pos`             : P(1) = Q30_ONE + a1 + a2 >= Q30_EPS > 0.
+--   4. `jury_poly_at_neg_one_pos`         : P(-1) = Q30_ONE - a1 + a2 >= Q30_EPS > 0.
+--   5. `jury_no_outer_real_roots`         : For EVERY rational z = num/den with |z| >= 1, P(z) > 0.
+--   6. `jury_complex_pole_radius_lt_one`  : Complex pole radius^2 = a2 / Q30_ONE <= Q30_R / Q30_ONE < 1.
+--   7. `upstream_butterworth_bug_rejected`: Upstream ButterworthLPF (fc=1kHz, fs=10kHz, order=4)
+--                                           violates InJurySafe (P(-1) < 0 -> pole outside |z|=1),
+--                                           whereas the corrected (+) sign convention satisfies InJurySafe.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.dsp_core.specs.Lemmas.ZRing use to_rat_inj, z_to_rat
+from Rattle.pll_iir.specs use
+    InJurySafe, Q30_EPS, Q30_ONE, Q30_R, char_poly, clamp_z, jury_project_spec
+from RattleFloats.Solve.Rat use alike, atom, ring
+from RattleIntegers.Integer use
+    magnitude, neg_ℤ, negative_part, pos, positive_part, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Clamping lemmas ----
+
+pub clamp_z_bounds : (x lo hi : ℤ) → lo ≤ℤ hi → (lo ≤ℤ clamp_z x lo hi) × (clamp_z x lo hi ≤ℤ hi)
+clamp_z_bounds x lo hi lo_le_hi = grind only (integers, lo_le_hi)
+
+pub clamp_z_id : (x lo hi : ℤ) → lo ≤ℤ x → x ≤ℤ hi → clamp_z x lo hi ≡ x
+clamp_z_id x lo hi lo_le x_le = grind only (integers, lo_le, x_le)
+
+-- ---- Theorem 1: Jury projector always outputs coefficients in the strict safe triangle ----
+
+pub jury_project_safe : (a1 a2 : ℤ) → InJurySafe (jury_project_spec a1 a2).0 (jury_project_spec a1 a2).1
+jury_project_safe a1 a2 =
+    let r_ord : neg_ℤ (pos Q30_R) ≤ℤ pos Q30_R = grind only (integers) in
+    let a2_b = clamp_z_bounds a2 (neg_ℤ (pos Q30_R)) (pos Q30_R) r_ord in
+    let a2_c = clamp_z a2 (neg_ℤ (pos Q30_R)) (pos Q30_R) in
+    let lim = pos Q30_ONE +ℤ a2_c -ℤ pos Q30_EPS in
+    let lim_ord : neg_ℤ lim ≤ℤ lim = grind only (integers, a2_b.0, a2_b.1) in
+    let a1_b = clamp_z_bounds a1 (neg_ℤ lim) lim lim_ord in
+    (a2_b.0, a2_b.1, a1_b.0, a1_b.1)
+
+-- ---- Theorem 2: Jury projector is idempotent on already-safe coefficients ----
+
+pub jury_project_idempotent : (a1 a2 : ℤ) → InJurySafe a1 a2 → jury_project_spec a1 a2 ≡ (a1, a2)
+jury_project_idempotent a1 a2 safe =
+    let eq_a2 : clamp_z a2 (neg_ℤ (pos Q30_R)) (pos Q30_R) ≡ a2 =
+        clamp_z_id a2 (neg_ℤ (pos Q30_R)) (pos Q30_R) safe.0 safe.1 in
+    let eq_a1 : clamp_z a1 (neg_ℤ (pos Q30_ONE +ℤ a2 -ℤ pos Q30_EPS)) (pos Q30_ONE +ℤ a2 -ℤ pos Q30_EPS) ≡ a1 =
+        clamp_z_id a1 (neg_ℤ (pos Q30_ONE +ℤ a2 -ℤ pos Q30_EPS)) (pos Q30_ONE +ℤ a2 -ℤ pos Q30_EPS) safe.2 safe.3 in
+    rw (eq_a2, eq_a1) refl
+
+-- ---- Theorems 3 & 4: Jury boundary polynomials P(1) >= eps > 0 and P(-1) >= eps > 0 ----
+
+pub jury_poly_at_one_pos : (a1 a2 : ℤ) → InJurySafe a1 a2 → pos Q30_EPS ≤ℤ (pos Q30_ONE +ℤ a1 +ℤ a2)
+jury_poly_at_one_pos a1 a2 safe = grind only (integers, safe.2)
+
+pub jury_poly_at_neg_one_pos : (a1 a2 : ℤ) → InJurySafe a1 a2 → pos Q30_EPS ≤ℤ (pos Q30_ONE -ℤ a1 +ℤ a2)
+jury_poly_at_neg_one_pos a1 a2 safe = grind only (integers, safe.3)
+
+-- ---- Theorem 5: No real pole lies on or outside the unit circle (|z| >= 1) ----
+
+mul_le_nonneg : (u v w : ℤ) → pos 0 ≤ℤ w → u ≤ℤ v → u *ℤ w ≤ℤ v *ℤ w
+mul_le_nonneg u v w w_nn u_le_v =
+    let wu : positive_part w ≡ magnitude w = grind only (integers, w_nn) in
+    let wv : negative_part w ≡ 0 = grind only (integers, w_nn) in
+    let n = magnitude w in
+    let step : u *ℤ pos n ≤ℤ v *ℤ pos n = go n u v u_le_v in
+    let weq : w ≡ pos n = grind only (integers, wu, wv) in
+    rw weq step
+  where
+    go : (k : ℕ) (x y : ℤ) → x ≤ℤ y → x *ℤ pos k ≤ℤ y *ℤ pos k
+    go zero _ _ _ = grind only (integers)
+    go (suc k) x y le =
+        let ih = go k x y le in
+        grind only (integers, le, ih)
+
+mul_nonneg_nonneg : (u v : ℤ) → pos 0 ≤ℤ u → pos 0 ≤ℤ v → pos 0 ≤ℤ u *ℤ v
+mul_nonneg_nonneg u v u_nn v_nn =
+    let h = mul_le_nonneg (pos 0) u v v_nn u_nn in
+    grind only (integers, h)
+
+mul_pos_pos : (u v : ℤ) → pos 0 <ℤ u → pos 0 <ℤ v → pos 0 <ℤ u *ℤ v
+mul_pos_pos u v u_pos v_pos =
+    let h = mul_le_nonneg (pos 1) u v (grind only (integers, v_pos)) (grind only (integers, u_pos)) in
+    grind only (integers, v_pos, h)
+
+alg_id_z : (ab den a2 : ℤ)
+    → (pos Q30_ONE *ℤ ab) *ℤ ab
+      +ℤ neg_ℤ (pos Q30_ONE +ℤ a2 -ℤ pos Q30_EPS) *ℤ (ab *ℤ den)
+      +ℤ (a2 *ℤ den) *ℤ den
+      ≡ (pos Q30_ONE *ℤ ab -ℤ a2 *ℤ den) *ℤ (ab -ℤ den)
+        +ℤ (pos Q30_EPS *ℤ ab) *ℤ den
+alg_id_z ab den a2 = to_rat_inj _ _ (simp z_to_rat (ring (reify atom) unfold alike in tt))
+
+pub jury_no_outer_real_roots :
+    (a1 a2 num den : ℤ)
+    → InJurySafe a1 a2
+    → pos 0 <ℤ den
+    → den ≤ℤ pos (magnitude num)
+    → pos 0 <ℤ char_poly a1 a2 num den
+jury_no_outer_real_roots a1 a2 num den safe den_pos outer =
+    let ab = pos (magnitude num) in
+    let ab_pos : pos 0 <ℤ ab = grind only (integers, den_pos, outer) in
+    let diff_nn : pos 0 ≤ℤ (ab -ℤ den) = grind only (integers, outer) in
+    let lim = pos Q30_ONE +ℤ a2 -ℤ pos Q30_EPS in
+    let sign_split : (num ≡ ab) ⊎ (num ≡ neg_ℤ ab) = grind only (integers) in
+    let mid_lb : neg_ℤ lim *ℤ (ab *ℤ den) ≤ℤ (a1 *ℤ num) *ℤ den =
+        elim sign_split [
+          | inl is_pos ↦
+              let h1 : neg_ℤ lim ≤ℤ a1 = safe.2 in
+              let h2 : neg_ℤ lim *ℤ (ab *ℤ den) ≤ℤ a1 *ℤ (ab *ℤ den) =
+                  mul_le_nonneg (neg_ℤ lim) a1 (ab *ℤ den)
+                    (grind only (integers, mul_pos_pos ab den ab_pos den_pos)) h1 in
+              grind only (integers, is_pos, h2)
+          | inr is_neg ↦
+              let h1 : neg_ℤ lim ≤ℤ neg_ℤ a1 = grind only (integers, safe.3) in
+              let h2 : neg_ℤ lim *ℤ (ab *ℤ den) ≤ℤ (neg_ℤ a1) *ℤ (ab *ℤ den) =
+                  mul_le_nonneg (neg_ℤ lim) (neg_ℤ a1) (ab *ℤ den)
+                    (grind only (integers, mul_pos_pos ab den ab_pos den_pos)) h1 in
+              grind only (integers, is_neg, h2)
+        ] in
+    let sq_eq : (pos Q30_ONE *ℤ num) *ℤ num ≡ (pos Q30_ONE *ℤ ab) *ℤ ab =
+        elim sign_split [
+          | inl is_pos ↦ grind only (integers, is_pos)
+          | inr is_neg ↦ grind only (integers, is_neg)
+        ] in
+    let lead_pos : pos 0 ≤ℤ (pos Q30_ONE *ℤ ab -ℤ a2 *ℤ den) =
+        let h_a2 : a2 *ℤ den ≤ℤ pos Q30_R *ℤ den =
+            mul_le_nonneg a2 (pos Q30_R) den (grind only (integers, den_pos)) safe.1 in
+        let h_ab : pos Q30_ONE *ℤ den ≤ℤ pos Q30_ONE *ℤ ab =
+            let h = mul_le_nonneg den ab (pos Q30_ONE) (grind only (integers)) outer in
+            grind only (integers, h) in
+        let h_r : pos Q30_R *ℤ den ≤ℤ pos Q30_ONE *ℤ den =
+            mul_le_nonneg (pos Q30_R) (pos Q30_ONE) den (grind only (integers, den_pos)) (grind only (integers)) in
+        grind only (integers, h_a2, h_ab, h_r) in
+    let term1_nn : pos 0 ≤ℤ ((pos Q30_ONE *ℤ ab -ℤ a2 *ℤ den) *ℤ (ab -ℤ den)) =
+        mul_nonneg_nonneg (pos Q30_ONE *ℤ ab -ℤ a2 *ℤ den) (ab -ℤ den) lead_pos diff_nn in
+    let term2_pos : pos 0 <ℤ ((pos Q30_EPS *ℤ ab) *ℤ den) =
+        mul_pos_pos (pos Q30_EPS *ℤ ab) den
+          (mul_pos_pos (pos Q30_EPS) ab (grind only (integers)) ab_pos)
+          den_pos in
+    let alg_id = alg_id_z ab den a2 in
+    grind only (integers, sq_eq, mid_lb, alg_id, term1_nn, term2_pos)
+
+-- ---- Theorem 6: Complex-conjugate pole radius^2 = a2 / Q30_ONE <= Q30_R / Q30_ONE < 1 ----
+
+pub jury_complex_pole_radius_lt_one :
+    (a1 a2 : ℤ) → InJurySafe a1 a2 → (a2 ≤ℤ pos Q30_R) × (pos Q30_R <ℤ pos Q30_ONE)
+jury_complex_pole_radius_lt_one a1 a2 safe = (safe.1, grind only (integers))
+
+-- ---- Theorem 7: Upstream ButterworthLPF sign-bug counterexample vs corrected (+) sign ----
+-- At fc = 1 kHz, fs = 10 kHz, order = 4 (section 0):
+--   Buggy upstream (-) feedback yields effective (a1, a2) = (+1.657196, -0.810388) in Q30,
+--   which violates InJurySafe (P(-1) < 0, unstable pole outside unit circle).
+--   Corrected (+) feedback yields (a1, a2) = (-1.700964, +0.788504) in Q30, which satisfies InJurySafe.
+
+pub upstream_butterworth_bug_rejected : ¬ InJurySafe (pos 1779400900) (neg_ℤ (pos 870147460))
+upstream_butterworth_bug_rejected safe = grind only (integers, safe.3)
+
+pub corrected_butterworth_jury_safe : InJurySafe (neg_ℤ (pos 1826396100)) (pos 846649700)
+corrected_butterworth_jury_safe =
+    ( grind only (integers)
+    , grind only (integers)
+    , grind only (integers)
+    , grind only (integers)
+    )

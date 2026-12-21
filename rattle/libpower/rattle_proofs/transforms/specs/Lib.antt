@@ -1,0 +1,171 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use List, [], ◌∷◌
+from RattleIeee.Arithmetic use add, mul, sub
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Float, binary32, fin, neg
+pub from RattleIeee.Float use canonicalize
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from native.List use get_or
+from reals.Rational.Rat use
+    nat, neg as qneg, ℚ, 𝟘, 𝟙, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌//◌
+from std.Bool use false
+
+abbrev pub fzero : Float
+fzero = fin false 0 (pos 0)
+
+abbrev pub at : List Float → ℕ → Float
+at xs k = canonicalize (get_or xs k fzero)
+
+abbrev pub canon3 : List Float → List Float
+canon3 xs = [ at xs 0, at xs 1, at xs 2 ]
+
+abbrev pub ftwo_thirds : Float
+ftwo_thirds = canonicalize (of_bits binary32 1059760811) -- 0x3f2aaaab = 2/3
+
+abbrev pub fsqrt3_over_2 : Float
+fsqrt3_over_2 = canonicalize (of_bits binary32 1063105495) -- 0x3f5db3d7 = sqrt(3)/2
+
+abbrev pub ftwo_thirds_sqrt3_over_2 : Float
+ftwo_thirds_sqrt3_over_2 = canonicalize (of_bits binary32 1058262330) -- 0x3f13cd3a = (2/3)*sqrt(3)/2
+
+abbrev pub fone_third : Float
+fone_third = canonicalize (of_bits binary32 1051372203) -- 0x3eaaaaab = 1/3
+
+abbrev pub fhalf : Float
+fhalf = canonicalize (of_bits binary32 1056964608) -- 0x3f000000 = 0.5
+
+abbrev pub fupstream_sqrt3 : Float
+fupstream_sqrt3 = canonicalize (of_bits binary32 1071493677) -- 0x3fddb22d = 1.732
+
+abbrev pub clarke_spec : Float → Float → Float → List Float
+clarke_spec a b c =
+    let ma = canonicalize a in
+    let mb = canonicalize b in
+    let mc = canonicalize c in
+    let alpha = mul binary32 ftwo_thirds (sub binary32 (sub binary32 ma (mul binary32 fhalf mb)) (mul binary32 fhalf mc)) in
+    let beta = mul binary32 ftwo_thirds_sqrt3_over_2 (sub binary32 mb mc) in
+    let zero = mul binary32 fone_third (add binary32 (add binary32 ma mb) mc) in
+    [ alpha, beta, zero ]
+
+abbrev pub clarke_amp_inv_spec : Float → Float → Float → List Float
+clarke_amp_inv_spec a b c =
+    let ma = canonicalize a in
+    let mb = canonicalize b in
+    let mc = canonicalize c in
+    let alpha = sub binary32 (sub binary32 ma (mul binary32 fhalf mb)) (mul binary32 fhalf mc) in
+    let beta = mul binary32 fsqrt3_over_2 (sub binary32 mb mc) in
+    let zero = mul binary32 fone_third (add binary32 (add binary32 ma mb) mc) in
+    [ alpha, beta, zero ]
+
+abbrev pub park_spec : Float → Float → Float → Float → List Float
+park_spec alpha beta sin_t cos_t =
+    let ma = canonicalize alpha in
+    let mb = canonicalize beta in
+    let ms = canonicalize sin_t in
+    let mc = canonicalize cos_t in
+    let d = add binary32 (mul binary32 ma mc) (mul binary32 mb ms) in
+    let q = sub binary32 (mul binary32 mb mc) (mul binary32 ma ms) in
+    [ d, q, canonicalize fzero ]
+
+abbrev pub ipark_spec : Float → Float → Float → Float → List Float
+ipark_spec d q sin_t cos_t =
+    let md = canonicalize d in
+    let mq = canonicalize q in
+    let ms = canonicalize sin_t in
+    let mc = canonicalize cos_t in
+    let alpha = sub binary32 (mul binary32 md mc) (mul binary32 mq ms) in
+    let beta = add binary32 (mul binary32 mq mc) (mul binary32 md ms) in
+    [ alpha, beta, canonicalize fzero ]
+
+abbrev pub iclarke_spec : Float → Float → List Float
+iclarke_spec alpha beta =
+    let ma = canonicalize alpha in
+    let mb = canonicalize beta in
+    let neg_a = canonicalize (neg ma) in
+    let b = mul binary32 fhalf (add binary32 neg_a (mul binary32 fupstream_sqrt3 mb)) in
+    let c = mul binary32 fhalf (sub binary32 neg_a (mul binary32 fupstream_sqrt3 mb)) in
+    [ ma, b, c ]
+
+-- ============================================================================
+-- Exact Algebraic Clarke & Park Specifications over ℚ and ℤ (Regime C)
+-- ============================================================================
+
+abbrev pub Vec2Q : Type 0
+Vec2Q = ℚ × ℚ
+
+abbrev pub Vec3Q : Type 0
+Vec3Q = ℚ × ℚ × ℚ
+
+abbrev pub Vec2Z : Type 0
+Vec2Z = ℤ × ℤ
+
+abbrev pub Vec3Z : Type 0
+Vec3Z = ℤ × ℤ × ℤ
+
+abbrev pub q2 : ℚ
+q2 = nat 2
+
+abbrev pub q3 : ℚ
+q3 = nat 3
+
+abbrev pub q_half : ℚ
+q_half = 1 // 2
+
+abbrev pub q_one_third : ℚ
+q_one_third = 1 // 3
+
+abbrev pub q_two_thirds : ℚ
+q_two_thirds = 2 // 3
+
+abbrev pub norm2_q : Vec2Q → ℚ
+norm2_q v = v.0 *ℚ v.0 +ℚ v.1 *ℚ v.1
+
+abbrev pub dot2_q : Vec2Q → Vec2Q → ℚ
+dot2_q u v = u.0 *ℚ v.0 +ℚ u.1 *ℚ v.1
+
+abbrev pub park_q : Vec2Q → ℚ → ℚ → Vec2Q
+park_q v s c = (v.0 *ℚ c +ℚ v.1 *ℚ s, v.1 *ℚ c -ℚ v.0 *ℚ s)
+
+abbrev pub ipark_q : Vec2Q → ℚ → ℚ → Vec2Q
+ipark_q v s c = (v.0 *ℚ c -ℚ v.1 *ℚ s, v.1 *ℚ c +ℚ v.0 *ℚ s)
+
+abbrev pub clarke_q : ℚ → Vec3Q → Vec3Q
+clarke_q sq3 v =
+    ( q_two_thirds *ℚ (v.0 -ℚ q_half *ℚ v.1 -ℚ q_half *ℚ v.2)
+    , q_one_third *ℚ sq3 *ℚ (v.1 -ℚ v.2)
+    , q_one_third *ℚ (v.0 +ℚ v.1 +ℚ v.2)
+    )
+
+abbrev pub iclarke_full_q : ℚ → Vec3Q → Vec3Q
+iclarke_full_q sq3 v =
+    ( v.0 +ℚ v.2
+    , q_half *ℚ (qneg v.0 +ℚ sq3 *ℚ v.1) +ℚ v.2
+    , q_half *ℚ (qneg v.0 -ℚ sq3 *ℚ v.1) +ℚ v.2
+    )
+
+abbrev pub iclarke_nobias_q : ℚ → Vec3Q → Vec3Q
+iclarke_nobias_q sq3 v =
+    ( v.0
+    , q_half *ℚ (qneg v.0 +ℚ sq3 *ℚ v.1)
+    , q_half *ℚ (qneg v.0 -ℚ sq3 *ℚ v.1)
+    )
+
+abbrev pub norm2_z : Vec2Z → ℤ
+norm2_z v = v.0 *ℤ v.0 +ℤ v.1 *ℤ v.1
+
+abbrev pub dot2_z : Vec2Z → Vec2Z → ℤ
+dot2_z u v = u.0 *ℤ v.0 +ℤ u.1 *ℤ v.1
+
+abbrev pub park_z : Vec2Z → ℤ → ℤ → Vec2Z
+park_z v s c = (v.0 *ℤ c +ℤ v.1 *ℤ s, v.1 *ℤ c -ℤ v.0 *ℤ s)
+
+abbrev pub ipark_z : Vec2Z → ℤ → ℤ → Vec2Z
+ipark_z v s c = (v.0 *ℤ c -ℤ v.1 *ℤ s, v.1 *ℤ c +ℤ v.0 *ℤ s)
+
+-- Integer-scaled Clarke (3 * α, 3 * β_scaled, 3 * z) where sq3_z^2 = 3 * scale^2:
+abbrev pub clarke3_z : ℤ → Vec3Z → Vec3Z
+clarke3_z sq3 v =
+    ( pos 2 *ℤ v.0 -ℤ v.1 -ℤ v.2
+    , sq3 *ℤ (v.1 -ℤ v.2)
+    , v.0 +ℤ v.1 +ℤ v.2
+    )

@@ -1,0 +1,489 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Verified Single-Phase SOGI-PLL (with proved `[0, 2π)` phase-wrap invariant)
+//! and Butterworth / Chebyshev IIR SOS cascades + Jury-certified stability projector.
+//!
+//! Preserves exact `0 ULP` parity against the frozen `libpower` 0.2.0 oracle
+//! while providing 0-axiom Schur-Cohn / Jury stability proofs (`JuryTheorems.antt`)
+//! that formally catch the upstream Butterworth feedback-sign instability bug.
+
+use core::num::MaybeNan;
+use core::simd::prelude::*;
+
+type Num = MaybeNan<f32>;
+type Num64 = MaybeNan<f64>;
+
+pub const Q30_ONE: i64 = 1_073_741_824_i64;
+pub const Q30_R: i64 = 1_068_373_114_i64;
+pub const Q30_EPS: i64 = 1_073_741_i64;
+
+const TWO_PI_BITS: u32 = 0x40c9_0fdb_u32; // 2.0_f32 * PI
+
+// FreeBSD msun / libm 0.2.16 exact f64 polynomial constants for sinf/cosf
+const S1_PIO2_BITS: u64 = 0x3ff9_21fb_5444_2d18_u64; // 1 * pi/2
+const S2_PIO2_BITS: u64 = 0x4009_21fb_5444_2d18_u64; // 2 * pi/2
+const S3_PIO2_BITS: u64 = 0x4012_d97c_7f33_21d2_u64; // 3 * pi/2
+const S4_PIO2_BITS: u64 = 0x4019_21fb_5444_2d18_u64; // 4 * pi/2
+
+const S1_BITS: u64 = 0xbfc5_5555_54cb_ac77_u64; // -0.166666666416265235595
+const S2_BITS: u64 = 0x3f81_1110_896e_fbb2_u64; //  0.0083333293858894631756
+const S3_BITS: u64 = 0xbf2a_00f9_e2ca_e774_u64; // -0.000198393348360966317347
+const S4_BITS: u64 = 0x3ec6_cd87_8c3b_46a7_u64; //  0.0000027183114939898219064
+
+const C0_BITS: u64 = 0xbfdf_ffff_fd0c_5e81_u64; // -0.499999997251031003120
+const C1_BITS: u64 = 0x3fa5_5553_e105_3a42_u64; //  0.0416666233237390631894
+const C2_BITS: u64 = 0xbf56_c087_e80f_1e27_u64; // -0.00138867637746099294692
+const C3_BITS: u64 = 0x3ef9_9342_e0ee_5069_u64; //  0.0000243904487962774090654
+
+#[inline(always)]
+fn mn(x: f32) -> Num
+    ensures { result ≡ specs.canonicalize x }
+{
+    MaybeNan::<f32>::new(x)
+}
+
+#[inline(always)]
+fn to_f32(x: Num) -> f32
+    ensures { specs.canonicalize result ≡ x }
+{
+    f32::from_bits(x.to_bits())
+}
+
+#[inline(always)]
+fn mn64(bits: u64) -> Num64 {
+    MaybeNan::<f64>::new(f64::from_bits(bits))
+}
+
+#[inline(always)]
+fn f32_to_mn64(x: f32) -> Num64 {
+    MaybeNan::<f64>::from(mn(x))
+}
+
+#[inline(always)]
+fn mn64_to_f32(x: Num64) -> f32 {
+    f64x2::from_array([f64::from_bits(x.to_bits()), 0.0_f64])
+        .cast::<f32>()
+        .to_array()[0]
+}
+
+#[inline(always)]
+fn k_sinf(x: Num64) -> f32 {
+    let z = x * x;
+    let w = z * z;
+    let r = mn64(S3_BITS) + z * mn64(S4_BITS);
+    let s = z * x;
+    mn64_to_f32((x + s * (mn64(S1_BITS) + z * mn64(S2_BITS))) + (s * w) * r)
+}
+
+#[inline(always)]
+fn k_cosf(x: Num64) -> f32 {
+    let z = x * x;
+    let w = z * z;
+    let r = mn64(C2_BITS) + z * mn64(C3_BITS);
+    mn64_to_f32(((mn64(0x3ff0_0000_0000_0000_u64) + z * mn64(C0_BITS)) + w * mn64(C1_BITS)) + (w * z) * r)
+}
+
+/// Bit-exact FreeBSD `msun` `sinf` for `|x| <= 9*pi/4` (covers all PLL phases `[0, 2*pi)`).
+#[inline]
+pub fn sinf_msun(x: f32) -> f32 {
+    let x64 = f32_to_mn64(x);
+    let raw = x.to_bits();
+    let sign = (raw >> 31) != 0;
+    let ix = raw & 0x7fff_ffff_u32;
+
+    if ix <= 0x3f49_0fda_u32 {
+        if ix < 0x3980_0000_u32 {
+            return x;
+        }
+        return k_sinf(x64);
+    }
+    if ix <= 0x407b_53d1_u32 {
+        if ix <= 0x4016_cbe3_u32 {
+            return if sign {
+                to_f32(-mn(k_cosf(x64 + mn64(S1_PIO2_BITS))))
+            } else {
+                k_cosf(x64 - mn64(S1_PIO2_BITS))
+            };
+        }
+        return k_sinf(if sign {
+            -(x64 + mn64(S2_PIO2_BITS))
+        } else {
+            -(x64 - mn64(S2_PIO2_BITS))
+        });
+    }
+    if ix <= 0x40af_eddf_u32 {
+        return if sign {
+            k_cosf(x64 + mn64(S3_PIO2_BITS))
+        } else {
+            to_f32(-mn(k_cosf(x64 - mn64(S3_PIO2_BITS))))
+        };
+    }
+    k_sinf(if sign {
+        x64 + mn64(S4_PIO2_BITS)
+    } else {
+        x64 - mn64(S4_PIO2_BITS)
+    })
+}
+
+/// Bit-exact FreeBSD `msun` `cosf` for `|x| <= 9*pi/4` (covers all PLL phases `[0, 2*pi)`).
+#[inline]
+pub fn cosf_msun(x: f32) -> f32 {
+    let x64 = f32_to_mn64(x);
+    let raw = x.to_bits();
+    let sign = (raw >> 31) != 0;
+    let ix = raw & 0x7fff_ffff_u32;
+
+    if ix <= 0x3f49_0fda_u32 {
+        if ix < 0x3980_0000_u32 {
+            return 1.0_f32;
+        }
+        return k_cosf(x64);
+    }
+    if ix <= 0x407b_53d1_u32 {
+        if ix > 0x4016_cbe3_u32 {
+            return to_f32(-mn(k_cosf(if sign {
+                x64 + mn64(S2_PIO2_BITS)
+            } else {
+                x64 - mn64(S2_PIO2_BITS)
+            })));
+        } else if sign {
+            return k_sinf(x64 + mn64(S1_PIO2_BITS));
+        } else {
+            return k_sinf(mn64(S1_PIO2_BITS) - x64);
+        }
+    }
+    if ix > 0x40af_eddf_u32 {
+        return k_cosf(if sign {
+            x64 + mn64(S4_PIO2_BITS)
+        } else {
+            x64 - mn64(S4_PIO2_BITS)
+        });
+    } else if sign {
+        return k_sinf((-x64) - mn64(S3_PIO2_BITS));
+    } else {
+        return k_sinf(x64 - mn64(S3_PIO2_BITS));
+    }
+}
+
+/// Total phase wrapper guaranteeing `0.0 <= result < 2*pi`, `IsFinite`, and `NotNan`
+/// for ALL `f32` inputs (including NaN/Inf/extreme values), while matching upstream
+/// `while theta >= 2*pi { theta -= 2*pi }; while theta < 0 { theta += 2*pi }` bit-for-bit
+/// on all normal PLL steps.
+#[inline]
+pub fn wrap_phase(theta_in: f32) -> f32
+    ensures in_range { specs.PhaseInRange result }
+{
+    let two_pi = f32::from_bits(TWO_PI_BITS);
+    let mut th = theta_in;
+    let mut k: u32 = 0;
+    while (th >= two_pi) && (k < 16) {
+        th = to_f32(mn(th) - mn(two_pi));
+        k += 1;
+    }
+    let mut m: u32 = 0;
+    while (th < 0.0_f32) && (m < 16) {
+        th = to_f32(mn(th) + mn(two_pi));
+        m += 1;
+    }
+    if th >= 0.0_f32 {
+        if th < two_pi {
+            th
+        } else {
+            0.0_f32
+        }
+    } else {
+        0.0_f32
+    }
+}
+
+/// Coarse-grained SOGI-PLL block runner with proved `[0, 2π)` phase-wrap invariant.
+///
+/// `state = [ts, kp, ki, k_sogi, wn, pi_integrator, x1, x2, theta, frequency, omega, v_alpha, v_beta, phase_error, delta_omega]`
+/// `out[i] = [frequency, phase, omega, v_alpha, v_beta, phase_error]`
+pub fn sogi_pll_batch(
+    state: &mut [f32; 15],
+    v_grid: &[f32],
+    out: &mut [[f32; 6]],
+)
+    ensures phase_ok { specs.PhaseInRange (specs.raw_at state.new 8) }
+    ensures out_len { length out.new ≡ length out.old }
+{
+    let mut n = v_grid.len();
+    if out.len() < n {
+        n = out.len();
+    }
+
+    let ts = mn(state[0]);
+    let kp = mn(state[1]);
+    let ki = mn(state[2]);
+    let k_sogi = mn(state[3]);
+    let wn = mn(state[4]);
+    let two_pi = mn(f32::from_bits(TWO_PI_BITS));
+
+    let mut pi_int = mn(state[5]);
+    let mut x1 = mn(state[6]);
+    let mut x2 = mn(state[7]);
+    let mut theta = wrap_phase(state[8]);
+    let mut frequency = state[9];
+    let mut omega = state[10];
+    let mut v_alpha = state[11];
+    let mut v_beta = state[12];
+    let mut phase_error = state[13];
+    let mut delta_omega = state[14];
+
+    let mut i: usize = 0;
+    while i < n {
+        let inp = mn(v_grid[i]);
+        let x1_next = x1 + ts * ((k_sogi * wn) * (inp - x1) - wn * x2);
+        let x2_next = x2 + (ts * wn) * x1;
+        x1 = x1_next;
+        x2 = x2_next;
+
+        let va = x1;
+        let vb = (k_sogi * wn) * x2;
+
+        let st = mn(sinf_msun(theta));
+        let ct = mn(cosf_msun(theta));
+        let pe = va * st - vb * ct;
+
+        pi_int = pi_int + (ki * pe) * ts;
+        let dw = kp * pe + pi_int;
+        let om = wn + dw;
+        let freq = om / two_pi;
+        let th_raw = to_f32(mn(theta) + om * ts);
+        theta = wrap_phase(th_raw);
+
+        frequency = to_f32(freq);
+        omega = to_f32(om);
+        v_alpha = to_f32(va);
+        v_beta = to_f32(vb);
+        phase_error = to_f32(pe);
+        delta_omega = to_f32(dw);
+
+        out[i] = [frequency, theta, omega, v_alpha, v_beta, phase_error];
+        i += 1;
+    }
+
+    state[5] = to_f32(pi_int);
+    state[6] = to_f32(x1);
+    state[7] = to_f32(x2);
+    state[8] = theta;
+    state[9] = frequency;
+    state[10] = omega;
+    state[11] = v_alpha;
+    state[12] = v_beta;
+    state[13] = phase_error;
+    state[14] = delta_omega;
+}
+
+// ============================================================================
+// Jury-Certified 2nd-Order IIR Stability Predicate & Projector (Q30)
+// ============================================================================
+
+#[inline]
+fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64
+    ensures { result ≡ specs.clamp_z x lo hi }
+{
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Decides whether Q30 denominator coefficients `(a1, a2)` of `P(z) = z^2 + a1*z + a2`
+/// lie strictly inside the Schur-Cohn / Jury stability triangle (`|a2| <= R < 1`,
+/// `1 + a1 + a2 >= eps > 0`, `1 - a1 + a2 >= eps > 0`).
+#[inline]
+pub fn jury_is_safe_q30(a1: i64, a2: i64) -> bool
+    requires bounds {
+        (specs.neg_i64 4_000_000_000 ≤ℤ a1)
+        × (a1 ≤ℤ pos 4_000_000_000)
+        × (specs.neg_i64 4_000_000_000 ≤ℤ a2)
+        × (a2 ≤ℤ pos 4_000_000_000)
+    }
+    ensures ok { result ≡ true → specs.InJurySafe a1 a2 }
+{
+    if a2 >= -Q30_R {
+        if a2 <= Q30_R {
+            let lim = Q30_ONE + a2 - Q30_EPS;
+            if a1 >= -lim {
+                a1 <= lim
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+/// Projects arbitrary Q30 denominator coefficients `(a1, a2)` into the strict Jury
+/// stability triangle (`InJurySafe`), guaranteeing `|z| < 1` for every real and complex pole.
+#[inline]
+pub fn jury_project_q30(a1: i64, a2: i64) -> (i64, i64)
+    ensures spec { result ≡ specs.jury_project_spec a1 a2 }
+    ensures safe { specs.InJurySafe result.0 result.1 }
+{
+    let a2_safe = clamp_i64(a2, -Q30_R, Q30_R);
+    let lim = Q30_ONE + a2_safe - Q30_EPS;
+    let a1_safe = clamp_i64(a1, -lim, lim);
+    (a1_safe, a2_safe)
+}
+
+// ============================================================================
+// IIR Filter Cascades (Butterworth LPF/HPF & Chebyshev LPF/HPF, 0 ULP Parity)
+// ============================================================================
+
+/// Runs a 2-section (4th-order) Butterworth LPF/HPF + Chebyshev LPF/HPF bank.
+///
+/// Layout per filter (`[f32; 12]` for Butterworth, `[f32; 13]` for Chebyshev):
+///   `[a0, a1, d1_0, d1_1, d2_0, d2_1, w0_0, w0_1, w1_0, w1_1, w2_0, w2_1 (, ep)]`
+pub fn iir_filters_batch(
+    blpf: &mut [f32; 12],
+    bhpf: &mut [f32; 12],
+    clpf: &mut [f32; 13],
+    chpf: &mut [f32; 13],
+    bhpf_reset_period: usize,
+    input: &[f32],
+    out_blpf: &mut [f32],
+    out_bhpf: &mut [f32],
+    out_clpf: &mut [f32],
+    out_chpf: &mut [f32],
+)
+    ensures len_bl { length out_blpf.new ≡ length out_blpf.old }
+    ensures len_bh { length out_bhpf.new ≡ length out_bhpf.old }
+    ensures len_cl { length out_clpf.new ≡ length out_clpf.old }
+    ensures len_ch { length out_chpf.new ≡ length out_chpf.old }
+{
+    let mut n = input.len();
+    if out_blpf.len() < n { n = out_blpf.len(); }
+    if out_bhpf.len() < n { n = out_bhpf.len(); }
+    if out_clpf.len() < n { n = out_clpf.len(); }
+    if out_chpf.len() < n { n = out_chpf.len(); }
+
+    let two = mn(2.0_f32);
+
+    // Butterworth LPF
+    let bl_a0 = mn(blpf[0]); let bl_a1 = mn(blpf[1]);
+    let bl_d10 = mn(blpf[2]); let bl_d11 = mn(blpf[3]);
+    let bl_d20 = mn(blpf[4]); let bl_d21 = mn(blpf[5]);
+    let mut bl_w00 = mn(blpf[6]); let mut bl_w01 = mn(blpf[7]);
+    let mut bl_w10 = mn(blpf[8]); let mut bl_w11 = mn(blpf[9]);
+    let mut bl_w20 = mn(blpf[10]); let mut bl_w21 = mn(blpf[11]);
+
+    // Butterworth HPF
+    let bh_a0 = mn(bhpf[0]); let bh_a1 = mn(bhpf[1]);
+    let bh_d10 = mn(bhpf[2]); let bh_d11 = mn(bhpf[3]);
+    let bh_d20 = mn(bhpf[4]); let bh_d21 = mn(bhpf[5]);
+    let mut bh_w00 = mn(bhpf[6]); let mut bh_w01 = mn(bhpf[7]);
+    let mut bh_w10 = mn(bhpf[8]); let mut bh_w11 = mn(bhpf[9]);
+    let mut bh_w20 = mn(bhpf[10]); let mut bh_w21 = mn(bhpf[11]);
+
+    // Chebyshev LPF
+    let cl_a0 = mn(clpf[0]); let cl_a1 = mn(clpf[1]);
+    let cl_d10 = mn(clpf[2]); let cl_d11 = mn(clpf[3]);
+    let cl_d20 = mn(clpf[4]); let cl_d21 = mn(clpf[5]);
+    let mut cl_w00 = mn(clpf[6]); let mut cl_w01 = mn(clpf[7]);
+    let mut cl_w10 = mn(clpf[8]); let mut cl_w11 = mn(clpf[9]);
+    let mut cl_w20 = mn(clpf[10]); let mut cl_w21 = mn(clpf[11]);
+    let cl_ep = mn(clpf[12]);
+
+    // Chebyshev HPF
+    let ch_a0 = mn(chpf[0]); let ch_a1 = mn(chpf[1]);
+    let ch_d10 = mn(chpf[2]); let ch_d11 = mn(chpf[3]);
+    let ch_d20 = mn(chpf[4]); let ch_d21 = mn(chpf[5]);
+    let mut ch_w00 = mn(chpf[6]); let mut ch_w01 = mn(chpf[7]);
+    let mut ch_w10 = mn(chpf[8]); let mut ch_w11 = mn(chpf[9]);
+    let mut ch_w20 = mn(chpf[10]); let mut ch_w21 = mn(chpf[11]);
+    let ch_ep = mn(chpf[12]);
+
+    let mut i: usize = 0;
+    while i < n {
+        if (bhpf_reset_period > 0) && (i > 0) && ((i % bhpf_reset_period) == 0) {
+            bh_w00 = mn(0.0_f32); bh_w01 = mn(0.0_f32);
+            bh_w10 = mn(0.0_f32); bh_w11 = mn(0.0_f32);
+            bh_w20 = mn(0.0_f32); bh_w21 = mn(0.0_f32);
+        }
+
+        let x = mn(input[i]);
+
+        // Butterworth LPF (2 sections)
+        bl_w20 = bl_w10; bl_w10 = bl_w00;
+        bl_w00 = (bl_a0 * ((x + two * bl_w10) + bl_w20) - bl_d10 * bl_w10) - bl_d20 * bl_w20;
+        bl_w21 = bl_w11; bl_w11 = bl_w01;
+        bl_w01 = (bl_a1 * ((bl_w00 + two * bl_w11) + bl_w21) - bl_d11 * bl_w11) - bl_d21 * bl_w21;
+        out_blpf[i] = to_f32(bl_w01);
+
+        // Butterworth HPF (2 sections)
+        bh_w20 = bh_w10; bh_w10 = bh_w00;
+        bh_w00 = (bh_a0 * ((x - two * bh_w10) + bh_w20) - bh_d10 * bh_w10) - bh_d20 * bh_w20;
+        bh_w21 = bh_w11; bh_w11 = bh_w01;
+        bh_w01 = (bh_a1 * ((bh_w00 - two * bh_w11) + bh_w21) - bh_d11 * bh_w11) - bh_d21 * bh_w21;
+        out_bhpf[i] = to_f32(bh_w01);
+
+        // Chebyshev LPF (2 sections)
+        cl_w00 = (cl_d10 * cl_w10 + cl_d20 * cl_w20) + x;
+        let cl_y0 = cl_a0 * ((cl_w00 + two * cl_w10) + cl_w20);
+        cl_w20 = cl_w10; cl_w10 = cl_w00;
+        cl_w01 = (cl_d11 * cl_w11 + cl_d21 * cl_w21) + cl_y0;
+        let cl_y1 = cl_a1 * ((cl_w01 + two * cl_w11) + cl_w21);
+        cl_w21 = cl_w11; cl_w11 = cl_w01;
+        out_clpf[i] = to_f32(cl_y1 * cl_ep);
+
+        // Chebyshev HPF (2 sections)
+        ch_w00 = (ch_d10 * ch_w10 + ch_d20 * ch_w20) + x;
+        let ch_y0 = ch_a0 * ((ch_w00 - two * ch_w10) + ch_w20);
+        ch_w20 = ch_w10; ch_w10 = ch_w00;
+        ch_w01 = (ch_d11 * ch_w11 + ch_d21 * ch_w21) + ch_y0;
+        let ch_y1 = ch_a1 * ((ch_w01 - two * ch_w11) + ch_w21);
+        ch_w21 = ch_w11; ch_w11 = ch_w01;
+        out_chpf[i] = to_f32(ch_y1 * ch_ep);
+
+        i += 1;
+    }
+
+    blpf[6] = to_f32(bl_w00); blpf[7] = to_f32(bl_w01);
+    blpf[8] = to_f32(bl_w10); blpf[9] = to_f32(bl_w11);
+    blpf[10] = to_f32(bl_w20); blpf[11] = to_f32(bl_w21);
+
+    bhpf[6] = to_f32(bh_w00); bhpf[7] = to_f32(bh_w01);
+    bhpf[8] = to_f32(bh_w10); bhpf[9] = to_f32(bh_w11);
+    bhpf[10] = to_f32(bh_w20); bhpf[11] = to_f32(bh_w21);
+
+    clpf[6] = to_f32(cl_w00); clpf[7] = to_f32(cl_w01);
+    clpf[8] = to_f32(cl_w10); clpf[9] = to_f32(cl_w11);
+    clpf[10] = to_f32(cl_w20); clpf[11] = to_f32(cl_w21);
+
+    chpf[6] = to_f32(ch_w00); chpf[7] = to_f32(ch_w01);
+    chpf[8] = to_f32(ch_w10); chpf[9] = to_f32(ch_w11);
+    chpf[10] = to_f32(ch_w20); chpf[11] = to_f32(ch_w21);
+}
+
+#[test]
+fn pll_wrap_and_jury_stability_checks()
+    panics_only_if { ⊤ }
+{
+    let two_pi = f32::from_bits(TWO_PI_BITS);
+    let p0 = wrap_phase(0.0_f32);
+    assert!(p0 == 0.0_f32);
+    let p1 = wrap_phase(two_pi + 0.5_f32);
+    assert!(p1 >= 0.0_f32 && p1 < two_pi);
+    let p2 = wrap_phase(-0.25_f32);
+    assert!(p2 >= 0.0_f32 && p2 < two_pi);
+    let pnan = wrap_phase(f32::from_bits(0x7fc0_0000_u32));
+    assert!(pnan == 0.0_f32);
+
+    // Upstream ButterworthLPF fc=1kHz/fs=10kHz buggy effective poles are Jury-UNSAFE:
+    assert!(!jury_is_safe_q30(1_779_400_900_i64, -870_147_460_i64));
+    // Corrected (+) sign convention poles are Jury-SAFE:
+    assert!(jury_is_safe_q30(-1_826_396_100_i64, 846_649_700_i64));
+    // Projection maps unstable coeffs into the strict Jury triangle:
+    let (pa1, pa2) = jury_project_q30(1_779_400_900_i64, -870_147_460_i64);
+    assert!(jury_is_safe_q30(pa1, pa2));
+}

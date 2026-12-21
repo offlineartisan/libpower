@@ -1,0 +1,9 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod TransformTheorems
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from native.List use elements, get_elem?-eq-get_or, lengths
+
+pub ruleset default_tactic = (with_elements, elements, lengths, get_elem?-eq-get_or)

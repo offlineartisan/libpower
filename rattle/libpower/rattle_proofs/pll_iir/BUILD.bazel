@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "pll_iir",
+    visibility = ["//libpower:__subpackages__"],
+    deps = [
+        "//dsp_core",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "pll_iir_test",
+    size = "small",
+    crate = ":pll_iir",
+)
