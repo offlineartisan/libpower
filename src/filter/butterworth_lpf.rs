@@ -298,7 +298,7 @@ impl<const N: usize> ButterworthLPF<N> {
         self.t = 1.0 / fs;
 
         // Pre-warp cutoff frequency (Tustin transformation)
-        let a = tanf(PI * fc * self.t / 2.0);
+        let a = tanf(PI * fc * self.t);
         let a2 = a * a;
 
         // Calculate coefficients for each section
@@ -407,20 +407,45 @@ impl<const N: usize> ButterworthLPF<N> {
     pub fn process(&mut self, input: f32) -> f32 {
         let mut x = input;
 
-        // Process through each second-order section
+        // Process through each second-order section (Direct Form II)
         for i in 0..self.n {
-            // Save previous states
+            self.w0[i] = self.d1[i] * self.w1[i] + self.d2[i] * self.w2[i] + x;
+            x = self.a[i] * (self.w0[i] + 2.0 * self.w1[i] + self.w2[i]);
             self.w2[i] = self.w1[i];
             self.w1[i] = self.w0[i];
-
-            // Process current input
-            self.w0[i] = self.a[i] * (x + 2.0 * self.w1[i] + self.w2[i])
-                - self.d1[i] * self.w1[i]
-                - self.d2[i] * self.w2[i];
-
-            x = self.w0[i]; // Output becomes input for the next section
         }
 
         x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_butterworth_lpf_stability_and_dc_gain() {
+        for &order in &[2usize, 4, 6, 8] {
+            let mut lpf = ButterworthLPF::<4>::new_uninit();
+            lpf.init(order, 1000.0, 44100.0);
+            for i in 0..lpf.get_n() {
+                let d1 = lpf.d1[i];
+                let d2 = lpf.d2[i];
+                assert!(d2.abs() < 1.0, "order {order} sec {i}: |d2| >= 1 ({d2})");
+                assert!(1.0 - d1 - d2 > 0.0, "order {order} sec {i}: unstable at z=1");
+                assert!(1.0 + d1 - d2 > 0.0, "order {order} sec {i}: unstable at z=-1");
+            }
+            let mut y = lpf.process(1.0);
+            for _ in 0..1000 {
+                y = lpf.process(0.0);
+                assert!(y.is_finite());
+            }
+            assert!(y.abs() < 1e-4, "order {order}: impulse did not decay ({y})");
+            lpf.reset();
+            for _ in 0..2000 {
+                y = lpf.process(1.0);
+            }
+            assert!((y - 1.0).abs() < 1e-3, "order {order}: DC gain != 1 ({y})");
+        }
     }
 }
