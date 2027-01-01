@@ -18,7 +18,7 @@
 //!
 //! Each second-order section implements:
 //! ```text
-//! H(z) = a₀(1 - 2z⁻¹ + z⁻²) / (1 + d₁z⁻¹ + d₂z⁻²)
+//! H(z) = a₀(1 - 2z⁻¹ + z⁻²) / (1 - d₁z⁻¹ - d₂z⁻²)
 //! ```
 //!
 //! Where coefficients are calculated using the bilinear transformation (Tustin method)
